@@ -1,87 +1,223 @@
 # Kneepad
 
-A local safety layer for AI coding agents. It sits in front of the commands your agent runs, stops the ones that cannot be undone, takes a safety copy of the ones that can, and keeps a tamper-evident record of what happened.
+**A local safety layer for AI coding agents.** Kneepad checks commands before an agent runs them, blocks high-risk actions, snapshots selected destructive-but-recoverable operations, and records security-relevant decisions in a tamper-evident audit log.
 
-Zero dependencies. Python 3.11+. Linux, macOS and Windows. Runs entirely on your machine. MIT licensed.
+- **Local-first:** runs on your machine; no cloud service or telemetry required.
+- **No runtime dependencies:** Python 3.11+ and the standard library.
+- **Cross-platform:** Linux, macOS, and Windows.
+- **Open source:** MIT licensed.
+
+> AI agents can move fast. Kneepad is the safety check between an agent's intent and a command that could delete data, rewrite infrastructure, or damage a repository.
+
+## Why Kneepad?
+
+AI coding agents can execute shell commands, edit files, run database operations, and manage infrastructure. A mistaken command can have consequences that are difficult or impossible to reverse.
+
+Kneepad adds a local decision point before supported agent actions execute. It is designed to catch accidents and common agent mistakes—not to replace operating-system permissions, isolation, backups, or a security review.
 
 ## What it does
 
-- **Footgun database.** 253 rules (220 pattern rules plus 33 emitted by engine code) for the commands that ruin days: `rm -rf` on the wrong path, `git push --force` to main, `terraform destroy`, `DROP TABLE`, `kubectl delete ns`, `aws s3 rb --force`, `prisma migrate reset`, `curl | sh`, writes to `~/.ssh` and `.bashrc`, and more. Rules are pattern families (one rule covers every `delete`/`destroy`/`terminate` subcommand of a cloud CLI, for example), across about 570 named tools, including Windows and macOS tools. Count of rules is not coverage: more rules also means more false positives, so every rule must pass the benign corpus. Every rule ships with examples that the test suite executes.
-- **Understands shell, not just text.** Quotes, `$(...)`, backticks, heredocs, pipes, `bash -c`, `eval`, `ssh host '...'`, `docker exec`, `kubectl exec --`, `sudo`/`env`/`nice` wrappers, `npx`/`poetry run`/`bundle exec`, and shell scripts the agent is about to run. `echo "rm -rf /"` is not flagged. `DIR=; rm -rf $DIR/` is.
-- **Snapshots before risky-but-allowed actions.** Deleting untracked files, `git reset --hard`, `git clean`, `git branch -D` each take a copy first. Restore with `kneepad snapshots restore <id>`.
-- **Hash-chained audit log.** Every decision that has a finding (anything other than a plain allow), and every `kneepad run` decision, is appended to a JSONL log where each entry commits to the previous one and is signed with a local key. Editing, deleting, reordering or inserting entries is detected by `kneepad verify`.
-- **"Protected by Kneepad" badge.** `kneepad badge` writes an SVG, and refuses to if the hook is not installed or the log does not verify.
+### Detects destructive commands
 
-Decision model: Kneepad never says "allow". Safe commands pass through silently and keep your normal permission flow. Risky ones get `ask`. Catastrophic ones get `deny`. If Kneepad itself errors, it answers `ask`.
+The rule database contains **253 rules**: 220 pattern rules plus 33 findings emitted by engine code. They cover patterns across approximately 570 named tools, including common filesystem, Git, cloud, database, container, Kubernetes, package, Windows, and macOS commands.
 
-## Works with
+Examples include:
 
-Claude Code, OpenAI Codex CLI, Cursor, Gemini CLI, GitHub Copilot CLI, Cline, any tool with a command hook (generic JSON), any agent that runs `$SHELL -c` (`kneepad-shell`), and your own Python agents (`kneepad.api`). The decision is made on the action, so it does not matter which LLM is driving. Each integration is tested against the vendor's documented hook contract; none has yet been verified inside the real vendor app. See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for the exact status and known vendor-side limits.
+- **Filesystem:** recursive deletion against dangerous or unresolved paths
+- **Git:** force-pushing to protected branches and destructive resets
+- **Infrastructure:** Terraform destroy and Kubernetes namespace deletion
+- **Cloud storage:** forced bucket removal
+- **Databases:** destructive SQL and reset operations
+- **Shell pipelines:** commands such as curl piped to a shell
+- **Sensitive files:** writes to locations such as ~/.ssh
 
-## Platforms
+Rules are pattern families, not a count of individual commands. Every rule includes examples exercised by the test suite. The project also maintains a benign-command corpus to help catch false positives.
 
-| | Linux | macOS | Windows |
+### Understands shell structure
+
+Kneepad analyzes more than a raw string. It handles shell constructs and command wrappers including quotes, command substitution, backticks, heredocs, pipelines, bash -c, eval, ssh, docker exec, kubectl exec, sudo, env, nice, and common package runners.
+
+For example, a harmless echo containing the text rm -rf / should not be treated like an actual recursive deletion. Variable-dependent destructive paths are treated cautiously.
+
+### Uses three decision outcomes
+
+| Outcome | Meaning |
+|---|---|
+| **Allow** | Safe commands pass through silently; your normal agent permission flow remains in place. |
+| **Ask** | A risky action needs human attention. |
+| **Deny** | A catastrophic or non-overridable action is blocked. |
+
+If Kneepad encounters an internal error or cannot safely analyze an input, it fails closed to **Ask** rather than silently allowing the action.
+
+Some agent hook protocols do not support an interactive Ask response. For those integrations, Kneepad returns Deny because an unsupported response may be ignored by the host application. See the [integration support matrix](docs/INTEGRATIONS.md).
+
+### Takes safety snapshots
+
+Before selected risky-but-allowed operations, Kneepad creates a bounded local snapshot. Supported examples include deleting untracked files, git reset --hard, git clean, and git branch -D.
+
+Restore a snapshot with:
+
+~~~bash
+kneepad snapshots list
+kneepad snapshots restore <id>
+~~~
+
+Snapshots have size and file-count limits. If a snapshot cannot be created, Kneepad escalates the decision instead of proceeding as though the backup succeeded.
+
+### Keeps a tamper-evident audit log
+
+Findings and decisions made through kneepad run are written to a local JSONL log. Entries are hash-chained and signed with a local key. Use kneepad verify to detect edits, insertions, and reordering.
+
+For stronger detection of log-tail truncation, use kneepad anchor and store the resulting SEQ:HASH somewhere outside the machine. The audit log is intended to make accidental or casual tampering evident; it is not protection against an attacker who controls the user account or can access the local key.
+
+### Generates a protection badge
+
+kneepad badge generates a **Protected by Kneepad** SVG badge. It refuses to generate the badge if the hook is not installed or the audit log does not verify.
+
+## Supported agents and integrations
+
+Kneepad makes decisions based on the action presented to its hook, not on which LLM proposed it. It currently includes adapters for:
+
+| Agent / integration | Install command | Verification status |
+|---|---|---|
+| Claude Code | kneepad init --claude-code | Contract-tested |
+| OpenAI Codex CLI | kneepad init --target codex | Contract-tested |
+| Cursor | kneepad init --target cursor | Contract-tested |
+| Gemini CLI | kneepad init --target gemini | Contract-tested |
+| GitHub Copilot CLI | kneepad init --target copilot | Contract-tested |
+| Cline | kneepad init --target cline | Contract-tested |
+| Other tools with a command hook | Generic JSON hook | Contract-tested |
+| Shell-based agents | kneepad-shell wrapper | Tested with a stub shell |
+| Your own Python agent | kneepad.api | Unit-tested |
+
+**Important:** Contract-tested means the adapter and hook payloads are tested against the vendors' documented contracts, and the installed hook command is exercised in CI. It does **not** mean the integration has been validated inside the actual vendor application. No listed integration has yet reached that second verification level. Some hosts also have limitations around interactive Ask decisions.
+
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for the detailed matrix, host-specific caveats, and verification instructions. If you test Kneepad in a real agent application, please share the result in an issue.
+
+## Platform support
+
+| Capability | Linux | macOS | Windows |
 |---|---|---|---|
-| Command analysis | yes | yes: `diskutil`, `tmutil`, `csrutil`, `launchctl`, `security`, `dscl`, `osascript do shell script`, `/private` paths, case-insensitive volumes | yes: cmd.exe and PowerShell syntax, drive and UNC paths, `Remove-Item`/`del`/`rd`, registry, `-EncodedCommand` is decoded, `wsl`/`cmd /c`/`powershell -c` are unwrapped |
-| Agent hook installers | all | all | all except Cline (its docs say macOS and Linux only) |
-| Continuous integration | full suite and end-to-end QA | full suite and end-to-end QA | rule examples and platform tests gate the build; the full suite and the end-to-end QA run as informational steps and passed on real Windows runners for 0.3.1 |
+| Command analysis | Supported | Supported; includes macOS-specific commands and paths | Supported; includes cmd.exe and PowerShell syntax |
+| Agent hook installers | Supported | Supported | Supported, except Cline |
+| CI validation | Full suite and end-to-end QA | Full suite and end-to-end QA | Rule examples and platform tests gate the build; full suite and end-to-end QA are informational |
 
-Be clear about what this means. The Windows and macOS logic was written and unit-tested on Linux by simulating those platforms' paths and syntax, plus a mutation pass over the new code. The full suite passes on real macOS runners, and the Windows-specific tests pass on real Windows runners (Windows does not run the whole suite). Neither has been used by a person on a real machine with a real agent, so treat both as lightly proven. No agent integration has been run inside its real vendor app on any operating system. Known gaps are listed in [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md).
+The Windows and macOS analyzers include platform-specific logic, but not every path has been exercised by a person using a real agent on that operating system. Windows CI does not run the entire test suite. Treat cross-platform support as tested software with known limitations, not as a guarantee that every host-agent combination behaves identically.
 
 ## Install
 
-```
-pip install kneepad                        # Windows: py -m pip install kneepad
-kneepad init --claude-code                 # Claude Code
-kneepad init --target cursor --target gemini --target codex   # others (or --target all)
+Requires **Python 3.11 or later**.
+
+~~~bash
+python -m pip install kneepad
+~~~
+
+On Windows:
+
+~~~powershell
+py -m pip install kneepad
+~~~
+
+Initialize the hook for Claude Code:
+
+~~~bash
+kneepad init --claude-code
+~~~
+
+Or choose multiple supported targets:
+
+~~~bash
+kneepad init --target cursor --target gemini --target codex
+~~~
+
+To install all supported targets:
+
+~~~bash
+kneepad init --target all
+~~~
+
+Then run the diagnostic:
+
+~~~bash
 kneepad doctor
-```
+~~~
 
-From a checkout instead:
+The installer backs up the settings file it changes, preserves existing settings, and is safe to run again. kneepad uninstall removes only Kneepad's own configuration entry.
 
-```
-pip install .
-kneepad init --claude-code --scope project   # hook for this repo only
-```
+For a project-scoped Claude Code hook:
 
-`init` backs up your settings file, preserves everything in it, and is safe to run twice. `kneepad uninstall` removes only its own entry.
+~~~bash
+kneepad init --claude-code --scope project
+~~~
 
-## Try it without installing the hook
+## Try it
 
-```
-kneepad check 'rm -rf /'              # exit 20 (deny)
-kneepad check 'terraform destroy'     # exit 10 (ask)
-kneepad check 'ls -la'                # exit 0
+You can inspect decisions without installing an agent hook:
+
+~~~bash
+kneepad check 'rm -rf /'              # Deny (exit code 20)
+kneepad check 'terraform destroy'     # Ask (exit code 10)
+kneepad check 'ls -la'                # Allow (exit code 0)
+~~~
+
+Run a command through Kneepad:
+
+~~~bash
 kneepad run -- git push --force origin main
-```
+~~~
 
 ## Everyday commands
 
-| command | purpose |
+| Command | Purpose |
 |---|---|
-| `kneepad log` | recent decisions |
-| `kneepad verify` | check the hash chain and signatures |
-| `kneepad anchor` | print `SEQ:HASH` to store somewhere else (detects tail truncation) |
-| `kneepad snapshots list/show/restore/prune` | safety copies |
-| `kneepad rules list/show/validate` | browse and validate the footgun database |
-| `kneepad badge` | write the badge SVG |
+| kneepad doctor | Check installation and local setup |
+| kneepad check <command> | Analyze a command without running it |
+| kneepad run -- <command> | Check and then run a command according to the decision |
+| kneepad log | Show recent decisions |
+| kneepad verify | Verify the audit log |
+| kneepad anchor | Print a SEQ:HASH checkpoint |
+| kneepad snapshots list/show/restore/prune | Manage safety snapshots |
+| kneepad rules list/show/validate | Browse and validate rules |
+| kneepad badge | Generate the SVG badge |
+| kneepad uninstall | Remove Kneepad's installed hook entry |
 
-## Configuration
+## Configuration and trust boundaries
 
-User config at `~/.kneepad/config.toml` is trusted and can relax rules (`disable_rules`, `allow_patterns`, `allow_write_paths`, `mode = "monitor"`). A project `.kneepad.toml` is untrusted, because a cloned repo could carry one, so it can only tighten: extra `protected_paths`, `prod_markers`, `protected_branches`, `escalate`, a lower snapshot size cap. Rules marked `no_override` (for example `rm -rf /`) cannot be disabled by any config.
+User configuration lives at ~/.kneepad/config.toml. It is trusted and can relax selected rules through settings such as disable_rules, allow_patterns, allow_write_paths, and mode = "monitor".
 
-A production marker (`prod`, `production`, `prd` as a whole word) in a destructive infrastructure or database command escalates `ask` to `deny`.
+A project-level .kneepad.toml is treated as untrusted because a cloned repository can contain one. It can only tighten policy—for example, by adding protected paths, production markers, protected branches, or escalation rules. Rules marked no_override cannot be disabled through configuration.
 
-## What it is not
+A production marker such as prod, production, or prd in a destructive infrastructure or database command escalates an Ask decision to Deny.
 
-Read [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) before relying on it. In short: this catches accidents and common agent mistakes. It is not a sandbox, and it does not stop a determined adversary who can obfuscate commands.
+## What Kneepad is not
 
-## Development
+Kneepad is **not a sandbox, container, permission system, endpoint security product, or substitute for backups**. It cannot guarantee that every destructive action will be detected. Deliberately obfuscated commands, actions outside hooked tools, compromised user accounts, and other cases are outside its protection boundary.
 
-```
+Read the [threat model and known limits](docs/THREAT_MODEL.md) before relying on Kneepad in a production workflow.
+
+## Development and tests
+
+Run the test suite from a checkout:
+
+~~~bash
 python3 -m unittest discover -s tests
-```
+~~~
 
-472 tests: parser, SQL scanner, every rule example, about 280 everyday commands that must pass silently, about 120 destructive commands that must be stopped, audit tamper fuzzing (every single byte flip is detected), concurrent writers, hostile-repo handling, random-input robustness, and Windows and macOS path and syntax simulation. `python tools/smoke_hook.py` installs the hooks into a throwaway home and runs the written hook command through your real OS shell.
+The project currently documents **472 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
-Adding a rule: see [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md). The rule list is in [docs/FOOTGUNS.md](docs/FOOTGUNS.md).
+To exercise the installed hook command through your local shell:
+
+~~~bash
+python tools/smoke_hook.py
+~~~
+
+Contributions are welcome:
+
+- [Contributing guide](docs/CONTRIBUTING.md)
+- [Footgun rule catalogue](docs/FOOTGUNS.md)
+- [Integration details](docs/INTEGRATIONS.md)
+- [Threat model](docs/THREAT_MODEL.md)
+- [Changelog](CHANGELOG.md)
+- [Security policy](SECURITY.md)
+
+Kneepad is released under the [MIT License](LICENSE).
