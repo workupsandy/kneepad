@@ -286,7 +286,8 @@ class TestLosslessOutput(unittest.TestCase):
 
     def _stream(self, encoding):
         raw = io.BytesIO()
-        return raw, io.TextIOWrapper(raw, encoding=encoding)
+        # newline="\n": no translation, so the bytes are the same on Windows (where the default writes \r\n) and elsewhere.
+        return raw, io.TextIOWrapper(raw, encoding=encoding, newline="\n")
 
     def test_unencodable_characters_are_escaped_not_raised(self):
         raw, out = self._stream("ascii")
