@@ -75,6 +75,20 @@ def _utf8_streams() -> None:
             pass
 
 
+def _lossless_output() -> None:
+    """Never crash on text the output encoding cannot show.
+
+    Up to Python 3.14, redirected output (and a cp1252 Windows console) uses the locale encoding, so printing an audit log entry
+    with a character outside it (an accented path, a CJK file name, a check mark) raised UnicodeEncodeError. Python 3.15 makes
+    UTF-8 the default and hides the problem. The encoding is kept; what it cannot encode is written as an escape such as \\u65e5.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def cmd_hook(args) -> int:
     _utf8_streams()
     raw = sys.stdin.read()
@@ -735,6 +749,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 def _main(argv: Optional[List[str]] = None) -> int:
+    _lossless_output()
     raw = list(sys.argv[1:] if argv is None else argv)
     # `shell` and `run` forward arbitrary arguments (including -c and other dash options) to another
     # program, which argparse cannot express with REMAINDER when the first token starts with a dash.

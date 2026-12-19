@@ -106,7 +106,7 @@ The Windows and macOS analyzers include platform-specific logic, but not every p
 
 ## Install
 
-Requires **Python 3.11 or later**.
+Requires **Python 3.11 or later**. CI runs on 3.11, 3.12, 3.13, 3.14 and 3.15.
 
 ~~~bash
 python -m pip install kneepad
@@ -243,7 +243,7 @@ Run the test suite from a checkout:
 python3 -m unittest discover -s tests
 ~~~
 
-The project currently documents **546 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
+The project currently documents **568 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
 To exercise the installed hook command through your local shell:
 

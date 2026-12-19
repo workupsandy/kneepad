@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.8
+Python 3.14 and 3.15 are supported and tested.
+- New: PyPI classifiers and CI for Python 3.14 and 3.15 (3.15 on the newest build available, non-blocking while it is a pre-release).
+  The suite passed unchanged on both, also with warnings as errors, in development mode, and with UTF-8 mode on and off.
+- Fix: `kneepad log` (and any command that prints log text) crashed with UnicodeEncodeError when the output encoding could not
+  represent a character in the log, for example an accented path piped or redirected on Windows. Output now escapes such characters
+  instead. Python 3.15 makes UTF-8 the default, which hid the problem there but not on 3.11 to 3.14.
+- New: `.github/workflows/python-compat.yml` runs the suite on 3.14 and 3.15 on Linux, macOS and Windows with deprecation warnings
+  as errors, in development mode, and under ASCII and UTF-8 locales. It also runs weekly, so a new Python pre-release that breaks
+  Kneepad shows up before users hit it.
+- Tests: `tests/test_python_compat.py` keeps classifiers, the CI matrix and the version in step, rejects stdlib calls that 3.12
+  to 3.15 deprecated or removed, and covers colored help (3.14) and locale-independent output.
+- Note: on 3.14 argparse colors `--help` on a terminal (`NO_COLOR` turns it off) and 3.15 adds "maybe you meant" hints to
+  mistyped commands. Both come from Python itself.
+
 ## 0.3.7
 `kneepad coverage` now reads Codex CLI and Cursor, and works as a CI check.
 - New: Codex CLI (`~/.codex/sessions/**/rollout-*.jsonl`, `$CODEX_HOME`) and Cursor
