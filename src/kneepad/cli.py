@@ -18,11 +18,12 @@ from . import __version__
 from .adapters import ADAPTERS
 from .audit import AuditLog
 from .badge import make_badge
+from . import coverage as cov
 from .config import load_config
 from .engine import Analyzer
 from .hook import handle
 from .integrations import TARGETS, install_target, uninstall_target
-from .installer import InstallError, hook_command, install, is_installed, settings_path, uninstall
+from .installer import InstallError, hook_command, install, installed_matchers, is_installed, settings_path, uninstall, MATCHER
 from .rules import load_default_rules, load_rules_text
 from .snapshots import SnapshotError, SnapshotStore
 from .util import kneepad_home, redact
@@ -115,7 +116,7 @@ def cmd_init(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         print(f"Claude Code hook {result} in {path}")
-        if result == "installed":
+        if result in ("installed", "updated"):
             print("Restart Claude Code (or open /hooks) for the change to take effect.")
     elif not targets:
         print("Next: kneepad init --claude-code   (add --scope project to install for this repository only)")
@@ -155,10 +156,12 @@ def cmd_log(args) -> int:
         print(json.dumps(entries, indent=2))
         return 0
     for e in entries:
-        d = e.get("data", {})
+        d = e.get("data")
+        d = d if isinstance(d, dict) else {}
         extra = d.get("command") or d.get("path") or ""
-        rules = ",".join(f["rule"] for f in d.get("findings", []))
-        print(f"{e['seq']:>5} {e['ts']} {e['event']:<9} {d.get('action', ''):<6} {rules} {extra}"[:200])
+        findings = d.get("findings")
+        rules = ",".join(str(f.get("rule", "?")) for f in findings if isinstance(f, dict)) if isinstance(findings, list) else ""
+        print(f"{str(e.get('seq', '?')):>5} {e.get('ts', '?')} {str(e.get('event', '?')):<9} {str(d.get('action', '')):<6} {rules} {extra}"[:200])
     return 0
 
 
@@ -241,10 +244,63 @@ def cmd_snapshots(args) -> int:
             return 1
         return 0
     if args.snap_cmd == "prune":
+        if args.older_than_days is None and args.max_total_mb is None:
+            print("kneepad snapshots prune: no limit given, so only the built-in limits apply. "
+                  "Pass --older-than-days N and/or --max-total-mb N to prune more.", file=sys.stderr)
         removed = store.prune(older_than_days=args.older_than_days, max_total_mb=args.max_total_mb)
         print(f"removed {len(removed)} snapshots")
         return 0
     return 2
+
+
+def cmd_coverage(args) -> int:
+    """Reconcile the agent's own transcripts with what the hook recorded."""
+    import time
+
+    home = kneepad_home()
+    roots = list(args.transcripts or []) or [cov.default_transcript_root()]
+    roots = [os.path.expanduser(r) for r in roots]
+    missing = [r for r in roots if not os.path.exists(r)]
+    if len(missing) == len(roots):
+        print("kneepad coverage: no Claude Code transcripts found at " + ", ".join(missing) +
+              ". Pass --transcripts DIR_OR_FILE (Claude Code keeps them under ~/.claude/projects).", file=sys.stderr)
+        return 2
+    since = None if args.days <= 0 else time.time() - args.days * 86400
+    calls: List[cov.Call] = []
+    seen_ids: set = set()
+    for path in cov.find_transcripts(roots, since):
+        for c in cov.iter_calls(path):
+            if c.use_id in seen_ids:
+                continue
+            if since is not None and c.ts is not None and c.ts < since:
+                continue
+            if args.session and not c.session.startswith(args.session):
+                continue
+            seen_ids.add(c.use_id)
+            calls.append(c)
+    ledger = cov.read_ledger(home)
+    audit_entries = AuditLog(home).read_all()
+    cache: dict = {}
+
+    def matchers_for(cwd: str) -> List[str]:
+        if cwd not in cache:
+            cache[cwd] = cov.hook_matchers(cwd)[0]
+        return cache[cwd]
+
+    verdicts = cov.classify_calls(calls, ledger, audit_entries, matchers_for)
+    cov.retro_analyse(verdicts, max_analyse=args.max_analyze)
+    starts = [t for t in (cov.parse_ts(e.get("ts")) for e in ledger) if t is not None]
+    installed = any(cov.hook_matchers(d)[1] for d in ({c.cwd for c in calls} | {os.getcwd()}) if d)
+    window = "all time" if args.days <= 0 else f"last {args.days:g} days"
+    rep = cov.build_report(verdicts, max(1, args.limit), f"Claude Code transcripts under {', '.join(roots)} ({window})",
+                           min(starts) if starts else None, installed)
+    if args.json:
+        print(json.dumps(rep, indent=2))
+    else:
+        print(cov.render_report(rep), end="")
+    s = rep["summary"]
+    gap = s["blind_spots"] > 0 or bool(rep["uncovered_tools_that_can_act"])
+    return 1 if (args.fail_on_gap and gap) else 0
 
 
 def _check_item(ok: Optional[bool], label: str, detail: str = "") -> str:
@@ -303,6 +359,21 @@ def run_doctor(cwd: str) -> List[tuple]:
                   "user" if user_ok else ("project" if proj_ok else "not installed" if any_ok else "not found; run kneepad init --claude-code")))
     for t, scope in others:
         items.append((True, f"{t} hook installed", scope))
+    if claude_ok:
+        stale = []
+        for scope in ("user", "project"):
+            for m in installed_matchers(settings_path(scope, cwd)):
+                if m != MATCHER and "PowerShell" not in m:
+                    stale.append(scope)
+        if stale:
+            items.append((None, "Claude Code hook matcher is up to date",
+                          "missing the PowerShell tool; run kneepad init --claude-code to update it in place"))
+    if any_ok:
+        ledger = cov.read_ledger(home)
+        if ledger:
+            items.append((True, "hook has fired", f"{len(ledger)} calls recorded, last at {ledger[-1]['ts']}; see kneepad coverage"))
+        else:
+            items.append((None, "hook has fired", "no call recorded yet; run an agent session, then kneepad coverage"))
     items.append((True if subprocess.run(["git", "--version"], capture_output=True).returncode == 0 else None,
                   "git available (needed for git snapshots)", ""))
     cfg = load_config(cwd)
@@ -537,6 +608,17 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--older-than-days", type=float)
     x.add_argument("--max-total-mb", type=int)
     s.set_defaults(func=cmd_snapshots)
+
+    s = sub.add_parser("coverage", help="compare what the agent ran with what Kneepad saw (finds hook blind spots)")
+    s.add_argument("--days", type=float, default=7, help="look back this many days (default 7; 0 means all)")
+    s.add_argument("--transcripts", action="append", metavar="DIR_OR_FILE",
+                   help="Claude Code session files to read (default: ~/.claude/projects, or $CLAUDE_CONFIG_DIR/projects)")
+    s.add_argument("--session", help="only sessions whose id starts with this")
+    s.add_argument("--limit", type=int, default=10, help="rows to show per list (default 10)")
+    s.add_argument("--max-analyze", type=int, default=5000, help="most unseen calls to re-check (default 5000)")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--fail-on-gap", action="store_true", help="exit 1 when a blind spot or an uncovered tool is found")
+    s.set_defaults(func=cmd_coverage)
 
     s = sub.add_parser("doctor", help="check the installation")
     s.set_defaults(func=cmd_doctor)

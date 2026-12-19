@@ -76,12 +76,21 @@ _REDACTIONS = [
 ]
 
 
+_REDACT_SLACK = 512  # look this far past the limit so a secret that straddles it is seen whole before the cut
+
+
 def redact(text: str, limit: int = 4096) -> str:
-    """Redact obvious secrets and truncate. Best effort, not a guarantee."""
-    out = text if len(text) <= limit else text[:limit] + "...[truncated]"
+    """Redact obvious secrets and truncate. Best effort, not a guarantee.
+
+    Redaction runs before truncation. Cutting first could split a token below the length its pattern needs
+    (``ghp_`` plus 20 characters), which left a readable prefix of the secret in the audit log. Only a bounded
+    window past the limit is scanned, so a huge input cannot make this slow."""
+    window = text if len(text) <= limit + _REDACT_SLACK else text[: limit + _REDACT_SLACK]
     for pat, repl in _REDACTIONS:
-        out = pat.sub(repl, out)
-    return out
+        window = pat.sub(repl, window)
+    if len(text) <= limit:
+        return window
+    return window[:limit] + "...[truncated]"
 
 
 _OURS_RE = re.compile(r"""(?:(?:^|[\s"'/\\&])kneepad(?:\.exe)?|-m\s+kneepad)["']?\s+hook\s+[a-z]+\b""", re.I)

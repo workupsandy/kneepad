@@ -393,7 +393,6 @@ def _ignorable(az, p: str) -> bool:
 
 def _delete(az, name: str, toks: List[Tok], pipe_in: bool) -> None:
     args = toks[1:]
-    low = [t.text.lower() for t in args]
     recursive = any(
         (not t.quoted and _SWITCH_CLUSTER.fullmatch(t.text) and re.search(r"(?i)/s(?::|/|$)", t.text) is not None) or _RECURSE.match(t.text)
         for t in args

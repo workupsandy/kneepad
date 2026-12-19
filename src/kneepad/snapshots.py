@@ -110,7 +110,7 @@ def list_git_clean_paths(cwd: str, tokens: List[str]) -> List[str]:
     try:
         r = git(cwd, *git_clean_dry_run_args(tokens))
     except (OSError, subprocess.SubprocessError) as exc:
-        raise SnapshotError(f"git clean dry run failed: {exc}")
+        raise SnapshotError(f"git clean dry run failed: {exc}") from exc
     if r.returncode != 0:
         raise SnapshotError("git clean dry run failed: " + (r.stderr.strip() or "unknown error"))
     paths: List[str] = []
@@ -138,7 +138,7 @@ class SnapshotStore:
         sid = self._new_id()
         sdir = os.path.join(self.root, sid)
         os.makedirs(sdir, mode=0o700)
-        manifest = {"id": sid, "created": now_iso(), "cwd": plan.cwd, "kind": plan.kind, "rule": plan.rule_id}
+        manifest: dict = {"id": sid, "created": now_iso(), "cwd": plan.cwd, "kind": plan.kind, "rule": plan.rule_id}
         try:
             if plan.kind in ("files", "git-clean"):
                 manifest["items"] = self._copy_files(sdir, plan.paths)
@@ -258,9 +258,20 @@ class SnapshotStore:
         kind = m["kind"]
         if kind in ("files", "git-clean"):
             sdir = os.path.join(self.root, sid)
+            used: set = set()
             for it in m.get("items", []):
                 src = os.path.join(sdir, it["stored"])
-                dest = os.path.join(to, os.path.basename(it["orig"])) if to else it["orig"]
+                if to:
+                    # Two items can share a base name (src/build and docs/build): never let the second overwrite the first.
+                    leaf = os.path.basename(it["orig"].rstrip("/\\")) or "root"
+                    name, n = leaf, 1
+                    while name in used:
+                        n += 1
+                        name = f"{leaf}.{n}"
+                    used.add(name)
+                    dest = os.path.join(to, name)
+                else:
+                    dest = it["orig"]
                 if os.path.lexists(dest):
                     if not force:
                         msgs.append(f"skipped (exists, use --force): {dest}")

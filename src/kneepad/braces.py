@@ -22,7 +22,9 @@ def has_brace(text: str) -> bool:
 
 
 def _split_top(body: str) -> List[str]:
-    parts, depth, cur = [], 0, []
+    parts: List[str] = []
+    depth = 0
+    cur: List[str] = []
     for ch in body:
         if ch == "{":
             depth += 1

@@ -33,7 +33,7 @@ DEFAULT_PROD_MARKERS = [r"(?i)(?<![a-z0-9])(?:prod|production|prd)(?![a-z0-9])"]
 USER_KEYS = {
     "mode", "disable_rules", "action_overrides", "allow_patterns", "protected_paths",
     "allow_write_paths", "prod_markers", "snapshot_max_mb", "snapshot_max_files",
-    "snapshot_total_mb", "ignore_dirs", "protected_branches",
+    "snapshot_total_mb", "ignore_dirs", "protected_branches", "coverage_ledger",
 }
 PROJECT_KEYS = {"protected_paths", "prod_markers", "escalate", "snapshot_max_mb", "protected_branches"}
 
@@ -53,6 +53,7 @@ class Config:
     snapshot_total_mb: int = 2048
     ignore_dirs: Set[str] = field(default_factory=lambda: set(DEFAULT_IGNORE_DIRS))
     protected_branches: List[str] = field(default_factory=list)
+    coverage_ledger: bool = True
     warnings: List[str] = field(default_factory=list)
     sources: List[str] = field(default_factory=list)
 
@@ -85,6 +86,11 @@ def _apply_user(cfg: Config, data: dict, src: str) -> None:
             cfg.mode = mode
         else:
             cfg.warnings.append(f"{src}: mode must be 'enforce' or 'monitor'; ignored")
+    if "coverage_ledger" in data:
+        if isinstance(data["coverage_ledger"], bool):
+            cfg.coverage_ledger = data["coverage_ledger"]
+        else:
+            cfg.warnings.append(f"{src}: coverage_ledger must be true or false; ignored")
     if "disable_rules" in data:
         cfg.disable_rules |= set(_str_list(data["disable_rules"], "disable_rules", cfg.warnings, src))
     if "action_overrides" in data:

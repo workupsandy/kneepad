@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .adapters import Adapter, get_adapter
 from .audit import AuditLog
 from .config import load_config
+from .coverage import ledger_enabled, record_seen
 from .engine import Analyzer, Decision, Finding
 from .snapshots import SnapshotError, SnapshotStore
 from .util import redact, kneepad_home
@@ -87,6 +88,20 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
     def out(action: str, reason: str) -> Tuple[int, str]:
         return ad.render(action, reason)
 
+    recorded = False
+    parsed = None
+    payload: dict = {}
+
+    def note_seen() -> None:
+        # One short line per call that reached the hook (tool name, session, call id; never a command), written before the
+        # call is analysed so even a crash below leaves proof that the hook ran. `kneepad coverage` reads it.
+        nonlocal recorded
+        if recorded or parsed is None or parsed.kind is None:
+            return
+        recorded = True
+        tp = payload.get("transcript_path")
+        record_seen(home, integration, parsed.session, parsed.use_id, parsed.tool, parsed.kind, tp if isinstance(tp, str) else "")
+
     try:
         if len(stdin_text) > MAX_STDIN:
             return out("ask", "Kneepad: the tool input is too large to analyse. Confirm manually.")
@@ -106,6 +121,8 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
         if not cwd or not os.path.isdir(cwd):
             cwd = os.getcwd()
         cfg = load_config(cwd, home)
+        if cfg.coverage_ledger and ledger_enabled():
+            note_seen()
         az = Analyzer(config=cfg, cwd=cwd)
         if parsed.kind == "bash":
             cmd = tin.get("command", "")
@@ -153,6 +170,8 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
             reason += f"\nConfig warning: {w}"
         return out(decision.action, reason)
     except Exception as exc:  # fail to "ask" (or deny where there is no ask), never to silent allow
+        if ledger_enabled():
+            note_seen()
         try:
             audit.append("error", {"error": type(exc).__name__, "message": redact(str(exc), 300)})
         except Exception:

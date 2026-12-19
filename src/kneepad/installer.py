@@ -12,7 +12,9 @@ from typing import List
 
 from .util import is_kneepad_hook_command, quote_exe
 
-MATCHER = "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*"
+# PowerShell is Claude Code's separate shell tool (Windows, and opt-in elsewhere). Without it in the matcher the hook is never
+# called for those commands and nothing is checked. `kneepad coverage` is how you notice a gap like that.
+MATCHER = "Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit|mcp__.*"
 
 
 class InstallError(Exception):
@@ -103,6 +105,31 @@ def _groups(data: dict) -> List[dict]:
     return [g for g in pre if isinstance(g, dict)] if isinstance(pre, list) else []
 
 
+def installed_matchers(path: str) -> List[str]:
+    """The matcher of every PreToolUse group that runs Kneepad's hook (alone or beside someone else's)."""
+    try:
+        data = _load(path)
+    except InstallError:
+        return []
+    out: List[str] = []
+    for g in _groups(data):
+        hooks = g.get("hooks")
+        if isinstance(hooks, list) and any(_is_ours(h) for h in hooks):
+            out.append(str(g.get("matcher", "")))
+    return out
+
+
+def _refresh_matcher(data: dict) -> bool:
+    """Bring the matcher of a Kneepad-only group up to date. A group shared with someone else's hook is never touched."""
+    changed = False
+    for g in _groups(data):
+        hooks = g.get("hooks")
+        if isinstance(hooks, list) and hooks and all(_is_ours(h) for h in hooks) and g.get("matcher") != MATCHER:
+            g["matcher"] = MATCHER
+            changed = True
+    return changed
+
+
 def is_installed(path: str) -> bool:
     try:
         data = _load(path)
@@ -114,6 +141,10 @@ def is_installed(path: str) -> bool:
 def install(path: str, command: str) -> str:
     data = _load(path)
     if is_installed(path):
+        if _refresh_matcher(data):  # installed by an older Kneepad whose matcher missed a tool
+            _retry_sharing(lambda: shutil.copy2(path, path + ".kneepad-bak"))
+            _write_atomic(path, data)
+            return "updated"
         return "already-installed"
     hooks = data.setdefault("hooks", {})
     if not isinstance(hooks, dict):

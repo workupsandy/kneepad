@@ -239,7 +239,7 @@ class AuditLog:
                             n += 1
                             dest = f"{self.path}.corrupt-{int(time.time())}-{n}"
                         self._set_aside(fd, dest)
-                        raise _Rotated()
+                        raise _Rotated() from None
                 seq = (last["seq"] + 1) if last else 1
                 prev = last["hash"] if last else GENESIS
                 body = {"v": VERSION, "seq": seq, "ts": now_iso(), "event": event, "data": data, "prev": prev}
@@ -267,9 +267,11 @@ class AuditLog:
                     raw = raw.rstrip(b"\n")
                     if raw:
                         try:
-                            out.append(json.loads(raw))
+                            entry = json.loads(raw)
                         except ValueError:
                             continue
+                        if isinstance(entry, dict):  # a stray JSON array or number is not an entry
+                            out.append(entry)
         except FileNotFoundError:
             pass
         return out

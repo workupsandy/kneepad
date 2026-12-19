@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.6
+New: `kneepad coverage`, and a round of fixes from a full code review.
+- New: `kneepad coverage` reconciles the agent's own Claude Code transcripts with a ledger the hook now writes
+  (`~/.kneepad/seen.jsonl`: tool name, session and call id only, never a command or path). It reports blind spots (calls the hook
+  should have seen and did not), tools outside the installed matcher, and what Kneepad would have said about every unseen call.
+  Works before install as a "what would it have flagged" scan. Options: `--days`, `--transcripts`, `--session`, `--limit`,
+  `--json`, `--fail-on-gap`. Off with `coverage_ledger = false` (user config only) or `KNEEPAD_COVERAGE=0`.
+- New: `kneepad doctor` says whether the hook has ever fired and warns about a stale matcher.
+- Fix: the Claude Code hook matcher lacked the separate `PowerShell` tool, so PowerShell commands were never checked. `kneepad init`
+  now updates an older matcher in place (with a backup) and leaves groups shared with other hooks alone.
+- Fix: audit-log redaction truncated before redacting, so a secret cut at the limit left a readable prefix. It now redacts first.
+- Fix: `kneepad log` crashed on a log line that was valid JSON but not an object.
+- Fix: `kneepad snapshots prune` with no limit gave no hint that it only applies the built-in limits; it now says what to pass (exit code unchanged).
+- Fix: `kneepad snapshots restore --to` overwrote files with the same name from different folders; later ones now get `.2`, `.3`.
+- Fix: `kneepad init` printed no restart reminder when it updated an existing install.
+- Docs: README placeholders no longer vanish on GitHub, environment variables and config example documented, logging scope
+  corrected, comparison section added; known gaps listed in the threat model.
+- Packaging: Python 3.11 to 3.13 classifiers, SPDX license, `py.typed`; the publish workflow runs `twine check` and the tests.
+- 504 tests.
+
 ## 0.3.5
 Three rare forms that 0.3.4 let through as previews, found by a review of the released 0.3.4 diff, and a flaky test.
 - Fix: a preview flag written as another option's value is not a preview. `git push --force -o --dry-run` (also

@@ -19,7 +19,7 @@ Kneepad adds a local decision point before supported agent actions execute. It i
 
 ### Detects destructive commands
 
-The rule database contains **253 rules**: 220 pattern rules plus 33 findings emitted by engine code. They cover patterns across approximately 570 named tools, including common filesystem, Git, cloud, database, container, Kubernetes, package, Windows, and macOS commands.
+The rule database contains 253 rules (220 pattern rules plus 33 findings emitted by engine code). They cover patterns across approximately 570 named tools, including common filesystem, Git, cloud, database, container, Kubernetes, package, Windows, and macOS commands.
 
 Examples include:
 
@@ -66,7 +66,7 @@ Snapshots have size and file-count limits. If a snapshot cannot be created, Knee
 
 ### Keeps a tamper-evident audit log
 
-Findings and decisions made through kneepad run are written to a local JSONL log. Entries are hash-chained and signed with a local key. Use kneepad verify to detect edits, insertions, and reordering.
+Findings and decisions made by the agent hooks, `kneepad shell` and `kneepad run` are written to a local JSONL log. Entries are hash-chained and signed with a local key. Use kneepad verify to detect edits, insertions, and reordering.
 
 For stronger detection of log-tail truncation, use kneepad anchor and store the resulting SEQ:HASH somewhere outside the machine. The audit log is intended to make accidental or casual tampering evident; it is not protection against an attacker who controls the user account or can access the local key.
 
@@ -150,6 +150,22 @@ For a project-scoped Claude Code hook:
 kneepad init --claude-code --scope project
 ~~~
 
+### Shows what your hook never saw
+
+Every guard tells you what it blocked. `kneepad coverage` tells you what it never looked at. The hook writes one short line per tool call it receives (tool name, session and call id; never a command or a path) to `~/.kneepad/seen.jsonl`. The command reconciles that ledger with the agent's own session transcripts and reports:
+
+- **blind spots**: tool calls the agent made that your hook should have seen and did not (hook not loaded, crashed, or bypassed);
+- **uncovered tools**: tools outside the installed matcher, such as Claude Code's separate PowerShell tool in an install made before 0.3.6;
+- **what Kneepad would have said** about each unseen call, judged against the disk as it is now.
+
+~~~bash
+kneepad coverage                 # last 7 days of Claude Code sessions
+kneepad coverage --days 30 --json
+kneepad coverage --fail-on-gap   # exit 1 on a blind spot or uncovered tool (for scripts)
+~~~
+
+It also works before you install anything: with no ledger it shows what Kneepad would have flagged in your recent sessions. Limits: Claude Code transcripts only; the ledger is not signed (the audit log is the evidence, the ledger finds gaps); a call cancelled before it ran can look like a blind spot. Turn the ledger off with `coverage_ledger = false` in `~/.kneepad/config.toml` or `KNEEPAD_COVERAGE=0`. `kneepad doctor` also warns when the hook has never fired or the matcher is out of date.
+
 ## Try it
 
 You can inspect decisions without installing an agent hook:
@@ -170,16 +186,17 @@ kneepad run -- git push --force origin main
 
 | Command | Purpose |
 |---|---|
-| kneepad doctor | Check installation and local setup |
-| kneepad check <command> | Analyze a command without running it |
-| kneepad run -- <command> | Check and then run a command according to the decision |
-| kneepad log | Show recent decisions |
-| kneepad verify | Verify the audit log |
-| kneepad anchor | Print a SEQ:HASH checkpoint |
-| kneepad snapshots list/show/restore/prune | Manage safety snapshots |
-| kneepad rules list/show/validate | Browse and validate rules |
-| kneepad badge | Generate the SVG badge |
-| kneepad uninstall | Remove Kneepad's installed hook entry |
+| `kneepad doctor` | Check installation and local setup |
+| `kneepad check <command>` | Analyze a command without running it |
+| `kneepad run -- <command>` | Check and then run a command according to the decision |
+| `kneepad coverage` | Find tool calls the hook never saw |
+| `kneepad log` | Show recent decisions |
+| `kneepad verify` | Verify the audit log |
+| `kneepad anchor` | Print a SEQ:HASH checkpoint |
+| `kneepad snapshots list/show/restore/prune` | Manage safety snapshots |
+| `kneepad rules list/show/validate` | Browse and validate rules |
+| `kneepad badge` | Generate the SVG badge |
+| `kneepad uninstall` | Remove Kneepad's installed hook entry |
 
 ## Configuration and trust boundaries
 
@@ -187,7 +204,28 @@ User configuration lives at ~/.kneepad/config.toml. It is trusted and can relax 
 
 A project-level .kneepad.toml is treated as untrusted because a cloned repository can contain one. It can only tighten policy—for example, by adding protected paths, production markers, protected branches, or escalation rules. Rules marked no_override cannot be disabled through configuration.
 
+Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `KNEEPAD_HOME` | State directory (config, audit log, key, snapshots, coverage ledger). Default `~/.kneepad` |
+| `KNEEPAD_MODE` | `enforce` or `monitor`, overriding the config file for one run |
+| `KNEEPAD_REAL_SHELL` | The shell that `kneepad shell` hands approved commands to |
+| `KNEEPAD_COVERAGE` | `0` stops the hook writing the coverage ledger |
+
+Example `~/.kneepad/config.toml`:
+
+~~~toml
+mode = "enforce"
+coverage_ledger = true
+protected_branches = ["main", "release"]
+~~~
+
 A production marker such as prod, production, or prd in a destructive infrastructure or database command escalates an Ask decision to Deny.
+
+## How it compares
+
+A survey of public tools in December 2026 (command blockers such as destructive_command_guard and claude-code-safety-net, activity loggers such as Gryph, undo tools such as doover and Agent VCR) found three groups: blockers, loggers and undo systems. Kneepad combines the blocker, a signed hash-chained log and selective snapshots in one dependency-free package. `kneepad coverage` is the part none of the surveyed tools offered: a check of the guard's own record against the agent's transcript. That is a statement about the tools surveyed, not a claim about every tool. Several of them are larger, support more agents or have more rules, and some record every call with undo; check what you need.
 
 ## What Kneepad is not
 
@@ -203,7 +241,7 @@ Run the test suite from a checkout:
 python3 -m unittest discover -s tests
 ~~~
 
-The project currently documents **472 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
+The project currently documents **504 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
 To exercise the installed hook command through your local shell:
 

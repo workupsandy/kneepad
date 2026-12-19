@@ -11,7 +11,7 @@ import os
 import shutil
 import stat
 import sys
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Dict, Tuple
 
 from .installer import InstallError, _load, _write_atomic
 from .util import is_kneepad_hook_command, is_windows, quote_exe

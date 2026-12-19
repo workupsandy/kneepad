@@ -1,14 +1,15 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "kneepad"
-version = "0.3.5"
+version = "0.3.6"
 description = "A local safety layer for AI coding agents that checks destructive commands, creates selected safety snapshots, and keeps a tamper-evident audit log."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE*"]
 dependencies = []
 keywords = [
   "ai-agents",
@@ -21,11 +22,17 @@ keywords = [
   "safety",
 ]
 classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Typing :: Typed",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
-  "License :: OSI Approved :: MIT License",
   "Topic :: Security",
   "Topic :: Software Development :: Quality Assurance",
   "Topic :: Software Development :: Build Tools",
@@ -47,4 +54,4 @@ kneepad-shell = "kneepad.cli:shell_main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-kneepad = ["data/*.toml"]
+kneepad = ["data/*.toml", "py.typed"]
