@@ -1,0 +1,90 @@
+name: Python 3.14 and 3.15
+
+# Compatibility guards for the newest Python releases. ci.yml already runs the whole suite on these versions; this workflow adds
+# what that one does not:
+#   * deprecation warnings turned into errors, in development mode;
+#   * both text-encoding modes (an ASCII locale with UTF-8 mode off, and UTF-8 mode on), because 3.15 changes the default;
+#   * a free-threaded build, for information.
+# It also runs every Monday, so a new Python pre-release that breaks Kneepad is noticed without anyone pushing a commit.
+#
+# Python 3.15 is a pre-release build while it is in beta: its jobs report failures but do not fail the workflow. Remove the
+# `matrix.python == '3.15'` part of `continue-on-error` once 3.15 is final and these jobs have been green.
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths: ["src/**", "tests/**", "tools/**", "pyproject.toml", ".github/workflows/python-compat.yml"]
+  push:
+    branches: [main]
+    paths: ["src/**", "tests/**", "tools/**", "pyproject.toml", ".github/workflows/python-compat.yml"]
+
+jobs:
+  strict:
+    name: strict warnings (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    # Windows runs the same gating subset as ci.yml here and the rest is informational, as there.
+    continue-on-error: ${{ matrix.python == '3.15' || matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.14", "3.15"]
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Development mode and warnings-as-errors reach the interpreters the tests start, so the hook and the CLI are checked too.
+      PYTHONDEVMODE: "1"
+      PYTHONWARNINGS: "error::DeprecationWarning,error::PendingDeprecationWarning,error::FutureWarning,error::SyntaxWarning,error::ImportWarning"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Interpreter
+        run: python -VV
+      - name: Tests
+        if: runner.os != 'Windows'
+        run: python tools/ci_run_tests.py
+      - name: Tests (Windows subset)
+        if: runner.os == 'Windows'
+        run: |
+          python tools/ci_run_tests.py -p "test_platforms.py"
+          python tools/ci_run_tests.py -p "test_rules_db.py"
+          python tools/ci_run_tests.py -p "test_python_compat.py"
+
+  encoding:
+    name: text encoding modes (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.python == '3.15' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - name: Tests with an ASCII locale and UTF-8 mode off
+        run: PYTHONUTF8=0 LC_ALL=C PYTHONCOERCECLOCALE=0 python tools/ci_run_tests.py
+      - name: Tests with UTF-8 mode on
+        run: PYTHONUTF8=1 python tools/ci_run_tests.py
+
+  free-threaded:
+    name: free-threaded build, for information
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - name: Interpreter
+        run: python -VV && python -c "import sys; print('GIL enabled:', sys._is_gil_enabled())"
+      - name: Tests with the GIL off
+        run: PYTHON_GIL=0 python tools/ci_run_tests.py

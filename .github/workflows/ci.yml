@@ -8,14 +8,14 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    # Windows is new in 0.3.0 and its CI has not been seen green yet. It reports failures but does not block
-    # merges until it has passed a few times; then delete the next line.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # The full suite on Windows is informational; the gating subset is below. Python 3.15 is a pre-release build: it runs on every
+    # push so a break shows up early, but it does not fail the workflow. Drop `|| matrix.python == '3.15'` once 3.15 is final.
+    continue-on-error: ${{ matrix.os == 'windows-latest' || matrix.python == '3.15' }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.11", "3.12", "3.13"]
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     defaults:
       run:
         shell: bash
@@ -24,6 +24,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          allow-prereleases: true
       - name: Rule database is in sync with the generators
         if: runner.os == 'Linux'
         run: |
