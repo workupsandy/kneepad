@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.7
+`kneepad coverage` now reads Codex CLI and Cursor, and works as a CI check.
+- New: Codex CLI (`~/.codex/sessions/**/rollout-*.jsonl`, `$CODEX_HOME`) and Cursor
+  (`~/.cursor/projects/*/agent-transcripts`) transcripts, alongside Claude Code. `--agent claude|codex|cursor|all`, and files given
+  with `--transcripts` are attributed by content. Claude Code is matched exactly by call id. Codex is matched by call id where the
+  hook's id agrees and otherwise by counting per session and kind of call; Cursor transcripts have no ids or times, so it is always
+  by counting. Counted matches are marked approximate. Cursor file edits and Codex `apply_patch` cannot be guarded and are reported
+  as "unsupported", never as a gap in your setup. The Codex and Cursor layouts come from public descriptions, not vendor specs.
+- New: CI gate. `--fail-on blind,uncovered,flagged,unsupported,no-hook,no-calls` (`--fail-on-gap` is `blind,uncovered`), exit codes
+  0 pass, 1 check failed, 2 could not run. `--baseline FILE` and `--write-baseline FILE` accept today's gaps and fail only on new
+  ones. `--allow-tool`, `--ignore-approximate`, `--allow-empty`, `--no-analyze`.
+- New: `--format text|json|markdown|github`, `--summary-file`. `github` prints workflow annotations and appends a summary to
+  `$GITHUB_STEP_SUMMARY`. The JSON report is now version 2 (adds `agents`, `gaps` and `policy`; existing keys are unchanged).
+- Change: the hook now also records tool calls it receives but does not analyse (previously skipped), so agents that send every
+  tool through the hook (Codex, Gemini) are not reported as blind spots for those calls.
+- Docs: docs/CI.md, an example GitHub Actions workflow and a pre-push hook in examples/.
+- Tests: new files test_coverage_agents.py and test_coverage_ci.py.
+
 ## 0.3.6
 New: `kneepad coverage`, and a round of fixes from a full code review.
 - New: `kneepad coverage` reconciles the agent's own Claude Code transcripts with a ledger the hook now writes

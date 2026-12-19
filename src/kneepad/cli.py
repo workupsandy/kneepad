@@ -254,53 +254,96 @@ def cmd_snapshots(args) -> int:
 
 
 def cmd_coverage(args) -> int:
-    """Reconcile the agent's own transcripts with what the hook recorded."""
+    """Reconcile the agents' own transcripts with what the hook recorded; optionally act as a CI gate.
+
+    Exit codes: 0 passed (or no policy chosen), 1 a chosen check failed, 2 could not run (no transcripts, bad option or baseline)."""
     import time
 
     home = kneepad_home()
-    roots = list(args.transcripts or []) or [cov.default_transcript_root()]
-    roots = [os.path.expanduser(r) for r in roots]
-    missing = [r for r in roots if not os.path.exists(r)]
-    if len(missing) == len(roots):
-        print("kneepad coverage: no Claude Code transcripts found at " + ", ".join(missing) +
-              ". Pass --transcripts DIR_OR_FILE (Claude Code keeps them under ~/.claude/projects).", file=sys.stderr)
+    agents = list(dict.fromkeys(args.agent or ["all"]))
+    if "all" in agents:
+        agents = list(cov.AGENTS)
+    try:
+        fail_on = cov.parse_fail_on(list(args.fail_on or []) + (["gap"] if args.fail_on_gap else []))
+        baseline = cov.load_baseline(args.baseline) if args.baseline else None
+    except (ValueError, OSError) as exc:
+        print(f"kneepad coverage: {exc}", file=sys.stderr)
         return 2
+    fmt = "json" if args.json else args.format
     since = None if args.days <= 0 else time.time() - args.days * 86400
+    ledger = cov.read_ledger(home)
+    pairs, missing = cov.discover(agents, args.transcripts, since, ledger)
+    if not pairs and missing and (args.transcripts or len(missing) >= len(agents)):
+        if args.allow_empty:
+            pairs = []
+        else:
+            print("kneepad coverage: no transcripts found at " + ", ".join(missing) +
+                  ". Pass --transcripts DIR_OR_FILE, or --allow-empty if having no sessions is fine (Claude Code keeps them under "
+                  "~/.claude/projects, Codex under ~/.codex/sessions, Cursor under ~/.cursor/projects).", file=sys.stderr)
+            return 2
     calls: List[cov.Call] = []
     seen_ids: set = set()
-    for path in cov.find_transcripts(roots, since):
-        for c in cov.iter_calls(path):
-            if c.use_id in seen_ids:
+    for ag, path in pairs:
+        for c in cov.read_calls(ag, path):
+            key = (c.agent, c.use_id)
+            if c.use_id and c.ids_real and key in seen_ids:
                 continue
             if since is not None and c.ts is not None and c.ts < since:
                 continue
             if args.session and not c.session.startswith(args.session):
                 continue
-            seen_ids.add(c.use_id)
+            seen_ids.add(key)
             calls.append(c)
-    ledger = cov.read_ledger(home)
     audit_entries = AuditLog(home).read_all()
     cache: dict = {}
 
-    def matchers_for(cwd: str) -> List[str]:
-        if cwd not in cache:
-            cache[cwd] = cov.hook_matchers(cwd)[0]
-        return cache[cwd]
+    def matchers_for(agent: str, cwd: str) -> List[str]:
+        if (agent, cwd) not in cache:
+            cache[(agent, cwd)] = cov.hook_matchers(agent, cwd)[0]
+        return cache[(agent, cwd)]
 
     verdicts = cov.classify_calls(calls, ledger, audit_entries, matchers_for)
-    cov.retro_analyse(verdicts, max_analyse=args.max_analyze)
+    if not args.no_analyze:
+        cov.retro_analyse(verdicts, max_analyse=args.max_analyze)
     starts = [t for t in (cov.parse_ts(e.get("ts")) for e in ledger) if t is not None]
-    installed = any(cov.hook_matchers(d)[1] for d in ({c.cwd for c in calls} | {os.getcwd()}) if d)
+    present = sorted({c.agent for c in calls})
+    installed = {a: any(cov.hook_matchers(a, d)[1] for d in ({c.cwd for c in calls if c.agent == a} | {os.getcwd()}) if d) for a in present}
     window = "all time" if args.days <= 0 else f"last {args.days:g} days"
-    rep = cov.build_report(verdicts, max(1, args.limit), f"Claude Code transcripts under {', '.join(roots)} ({window})",
-                           min(starts) if starts else None, installed)
-    if args.json:
+    where = ", ".join(sorted({os.path.dirname(p) for _a, p in pairs})[:3]) or "no files"
+    rep = cov.build_report(verdicts, max(1, args.limit), f"{', '.join(present) or ', '.join(agents)} transcripts under {where} ({window})",
+                           min(starts) if starts else None, installed, allow_tools=args.allow_tool or [], agents_scanned=present)
+    if args.write_baseline:
+        try:
+            with open(args.write_baseline, "w", encoding="utf-8") as fh:
+                json.dump(cov.baseline_from_report(rep, fail_on or cov.GAP_CHECKS), fh, indent=2)
+                fh.write("\n")
+        except OSError as exc:
+            print(f"kneepad coverage: cannot write {args.write_baseline}: {exc}", file=sys.stderr)
+            return 2
+        print(f"kneepad coverage: accepted the current gaps in {args.write_baseline}; commit it, and CI will fail only on new ones.")
+        return 0
+    rep["policy"] = cov.evaluate_policy(rep, fail_on, baseline, args.ignore_approximate) if fail_on else \
+        {"fail_on": [], "baseline": False, "ignore_approximate": False, "passed": True, "violations": []}
+    md = cov.render_markdown(rep) if (fmt in ("markdown", "github") or args.summary_file) else ""
+    if fmt == "json":
         print(json.dumps(rep, indent=2))
+    elif fmt == "markdown":
+        print(md, end="")
+    elif fmt == "github":
+        print(cov.render_github(rep), end="")
+        print(cov.render_report(rep), end="")
     else:
         print(cov.render_report(rep), end="")
-    s = rep["summary"]
-    gap = s["blind_spots"] > 0 or bool(rep["uncovered_tools_that_can_act"])
-    return 1 if (args.fail_on_gap and gap) else 0
+    targets = [args.summary_file] if args.summary_file else []
+    if fmt == "github" and os.environ.get("GITHUB_STEP_SUMMARY"):
+        targets.append(os.environ["GITHUB_STEP_SUMMARY"])
+    for t in targets:
+        try:
+            with open(t, "a", encoding="utf-8") as fh:
+                fh.write(md + "\n")
+        except OSError as exc:
+            print(f"kneepad coverage: cannot write the summary to {t}: {exc}", file=sys.stderr)
+    return 0 if rep["policy"]["passed"] else 1
 
 
 def _check_item(ok: Optional[bool], label: str, detail: str = "") -> str:
@@ -609,15 +652,32 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--max-total-mb", type=int)
     s.set_defaults(func=cmd_snapshots)
 
-    s = sub.add_parser("coverage", help="compare what the agent ran with what Kneepad saw (finds hook blind spots)")
+    s = sub.add_parser("coverage", help="compare what the agents ran with what Kneepad saw (finds hook blind spots; a CI gate)",
+                       description="Compare the agents' own session transcripts with what the Kneepad hook recorded. "
+                                   "Exit codes: 0 passed, 1 a --fail-on check failed, 2 could not run.")
+    s.add_argument("--agent", action="append", choices=["claude", "codex", "cursor", "all"],
+                   help="which agent's transcripts to read (repeatable; default all)")
     s.add_argument("--days", type=float, default=7, help="look back this many days (default 7; 0 means all)")
     s.add_argument("--transcripts", action="append", metavar="DIR_OR_FILE",
-                   help="Claude Code session files to read (default: ~/.claude/projects, or $CLAUDE_CONFIG_DIR/projects)")
+                   help="session files to read, any agent (default: each agent's own folder under your home)")
     s.add_argument("--session", help="only sessions whose id starts with this")
     s.add_argument("--limit", type=int, default=10, help="rows to show per list (default 10)")
     s.add_argument("--max-analyze", type=int, default=5000, help="most unseen calls to re-check (default 5000)")
-    s.add_argument("--json", action="store_true")
-    s.add_argument("--fail-on-gap", action="store_true", help="exit 1 when a blind spot or an uncovered tool is found")
+    s.add_argument("--no-analyze", action="store_true", help="skip re-checking unseen calls (faster; no 'would have stopped' list)")
+    s.add_argument("--format", choices=["text", "json", "markdown", "github"], default="text",
+                   help="github prints workflow annotations and writes $GITHUB_STEP_SUMMARY")
+    s.add_argument("--json", action="store_true", help="same as --format json")
+    s.add_argument("--summary-file", metavar="PATH", help="also append a Markdown summary to this file")
+    s.add_argument("--fail-on", action="append", metavar="CHECKS",
+                   help="exit 1 when any of these is found: blind, uncovered, flagged, unsupported, no-hook, no-calls "
+                        "(comma separated; 'gap' = blind,uncovered; 'any' = all but unsupported and no-calls)")
+    s.add_argument("--fail-on-gap", action="store_true", help="same as --fail-on blind,uncovered")
+    s.add_argument("--allow-tool", action="append", metavar="NAME", help="ignore this tool name in the checks (repeatable)")
+    s.add_argument("--baseline", metavar="FILE", help="gaps already accepted; fail only on new ones")
+    s.add_argument("--write-baseline", metavar="FILE", help="accept today's gaps: write the baseline file and exit 0")
+    s.add_argument("--ignore-approximate", action="store_true",
+                   help="do not count blind spots found by counting (Codex, Cursor) when failing; Claude Code ids are exact")
+    s.add_argument("--allow-empty", action="store_true", help="no transcripts at all is not an error (exit 0)")
     s.set_defaults(func=cmd_coverage)
 
     s = sub.add_parser("doctor", help="check the installation")

@@ -32,6 +32,7 @@ Why "ask" becomes "deny" where the vendor has no ask: if a hook answers somethin
 ## Known vendor-side limits (not fixable by Kneepad)
 
 - **Cursor** has forum reports of hooks failing open on some malformed responses and of `ask` not stopping a command in sandbox mode. Kneepad only emits well-formed responses and uses `deny`, and installs with `failClosed: true`.
+- **Coverage:** `kneepad coverage` reads Claude Code, Codex CLI and Cursor session files. See [CI.md](CI.md) for how exactly each agent can be matched.
 - **Codex** runs non-managed hooks only after you review and trust them with `/hooks`. An untrusted hook does not run, so after install you must trust it.
 - **Gemini CLI** fingerprints project-level hooks and treats a changed hook as new and untrusted, so a project-scope install needs approval.
 - **Cline** hooks are macOS and Linux only.

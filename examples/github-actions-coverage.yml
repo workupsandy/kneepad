@@ -1,0 +1,45 @@
+# Copy to .github/workflows/kneepad-coverage.yml
+#
+# Fails the job when an agent ran a tool call that the Kneepad hook did not see, or used a tool outside the hook.
+# The check only means something if the agent runs on this same runner, so the agent step comes between install and check.
+# Replace the "Run the agent" step with your own. See docs/CI.md.
+name: Kneepad coverage
+on:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  agent-with-coverage-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kneepad and its hook
+        run: |
+          python -m pip install --upgrade kneepad
+          kneepad init --claude-code      # or: kneepad init --target codex   /   --target cursor
+          kneepad doctor
+
+      - name: Run the agent
+        run: |
+          echo "Replace this step with the command that runs your coding agent on this runner."
+
+      - name: Coverage gate
+        # --allow-empty: a run in which the agent did nothing is not a failure.
+        # --baseline: accepted gaps (create it with --write-baseline); delete the flag to start strict.
+        run: |
+          kneepad coverage --days 1 --format github \
+            --fail-on blind,uncovered --allow-empty \
+            ${{ hashFiles('.kneepad-coverage-baseline.json') != '' && '--baseline .kneepad-coverage-baseline.json' || '' }}
+
+      - name: Keep the machine-readable report
+        if: always()
+        run: kneepad coverage --days 1 --format json --allow-empty > kneepad-coverage.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kneepad-coverage
+          path: kneepad-coverage.json

@@ -159,7 +159,7 @@ class TestClassification(CoverageCase):
 
     def statuses(self, calls, ledger, audit=(), matchers=None):
         m = [installer.MATCHER] if matchers is None else matchers
-        return {v.call.use_id: v.status for v in cov.classify_calls(calls, ledger, list(audit), lambda cwd: m)}
+        return {v.call.use_id: v.status for v in cov.classify_calls(calls, ledger, list(audit), lambda agent, cwd: m)}
 
     def test_every_status(self):
         calls = [
@@ -296,7 +296,7 @@ class TestCoverageCommand(CoverageCase):
         self.assertEqual(rep["summary"]["tool_calls"], 3)
         rc, _, err = self.run_cli("coverage", "--transcripts", os.path.join(self.tmp, "nope"))
         self.assertEqual(rc, 2)
-        self.assertIn("no Claude Code transcripts", err)
+        self.assertIn("no transcripts found", err)
 
     def test_secrets_in_unseen_commands_are_masked_in_the_report(self):
         root = self.transcripts_dir([tool_use("toolu_1", "Bash", {"command": "rm -rf / # token=abcd1234secretvalue"}, iso(-60), cwd=self.proj)])

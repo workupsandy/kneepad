@@ -96,7 +96,7 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
         # One short line per call that reached the hook (tool name, session, call id; never a command), written before the
         # call is analysed so even a crash below leaves proof that the hook ran. `kneepad coverage` reads it.
         nonlocal recorded
-        if recorded or parsed is None or parsed.kind is None:
+        if recorded or parsed is None:
             return
         recorded = True
         tp = payload.get("transcript_path")
@@ -114,15 +114,17 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
         if not ad.event_ok(payload):
             return 0, ""
         parsed = ad.parse(payload)
-        if parsed.kind is None:
-            return ad.render("allow", "") if ad.requires_explicit_allow else (0, "")
-        tin = parsed.tin if isinstance(parsed.tin, dict) else {}
         cwd = parsed.cwd
         if not cwd or not os.path.isdir(cwd):
             cwd = os.getcwd()
         cfg = load_config(cwd, home)
+        # Recorded even when the tool is not one Kneepad analyses (kind None): the point of the ledger is proof the hook ran,
+        # and agents whose matcher is ".*" (Codex, Gemini) send every tool through it.
         if cfg.coverage_ledger and ledger_enabled():
             note_seen()
+        if parsed.kind is None:
+            return ad.render("allow", "") if ad.requires_explicit_allow else (0, "")
+        tin = parsed.tin if isinstance(parsed.tin, dict) else {}
         az = Analyzer(config=cfg, cwd=cwd)
         if parsed.kind == "bash":
             cmd = tin.get("command", "")

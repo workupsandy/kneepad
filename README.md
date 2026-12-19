@@ -152,19 +152,21 @@ kneepad init --claude-code --scope project
 
 ### Shows what your hook never saw
 
-Every guard tells you what it blocked. `kneepad coverage` tells you what it never looked at. The hook writes one short line per tool call it receives (tool name, session and call id; never a command or a path) to `~/.kneepad/seen.jsonl`. The command reconciles that ledger with the agent's own session transcripts and reports:
+Every guard tells you what it blocked. `kneepad coverage` tells you what it never looked at. The hook writes one short line per tool call it receives (tool name, session and call id; never a command or a path) to `~/.kneepad/seen.jsonl`. The command reconciles that ledger with the agent's own session transcripts (Claude Code, Codex CLI and Cursor) and reports:
 
 - **blind spots**: tool calls the agent made that your hook should have seen and did not (hook not loaded, crashed, or bypassed);
 - **uncovered tools**: tools outside the installed matcher, such as Claude Code's separate PowerShell tool in an install made before 0.3.6;
 - **what Kneepad would have said** about each unseen call, judged against the disk as it is now.
 
 ~~~bash
-kneepad coverage                 # last 7 days of Claude Code sessions
-kneepad coverage --days 30 --json
-kneepad coverage --fail-on-gap   # exit 1 on a blind spot or uncovered tool (for scripts)
+kneepad coverage                 # last 7 days, every agent it finds
+kneepad coverage --agent codex --days 30 --format json
+kneepad coverage --fail-on-gap   # exit 1 on a blind spot or uncovered tool (for scripts and CI)
 ~~~
 
-It also works before you install anything: with no ledger it shows what Kneepad would have flagged in your recent sessions. Limits: Claude Code transcripts only; the ledger is not signed (the audit log is the evidence, the ledger finds gaps); a call cancelled before it ran can look like a blind spot. Turn the ledger off with `coverage_ledger = false` in `~/.kneepad/config.toml` or `KNEEPAD_COVERAGE=0`. `kneepad doctor` also warns when the hook has never fired or the matcher is out of date.
+It also works before you install anything: with no ledger it shows what Kneepad would have flagged in your recent sessions. Claude Code is matched exactly by call id. Codex and Cursor are matched by call id where possible and otherwise by counting, which is approximate (Cursor transcripts carry no ids or times), and their file layouts come from public descriptions rather than vendor specifications. Cursor file edits and Codex `apply_patch` cannot be guarded and are reported as unsupported, not as gaps. The ledger is not signed (the audit log is the evidence, the ledger finds gaps); a call cancelled before it ran can look like a blind spot. Turn the ledger off with `coverage_ledger = false` in `~/.kneepad/config.toml` or `KNEEPAD_COVERAGE=0`. `kneepad doctor` also warns when the hook has never fired or the matcher is out of date.
+
+**As a CI check for teams:** `kneepad coverage --fail-on blind,uncovered` exits 1 when the hook missed a call or does not cover a tool, with `--baseline` to accept today's gaps and fail only on new ones, GitHub annotations and step summary (`--format github`), and a JSON report. It works wherever the agent runs (CI jobs, dev containers, or a local pre-push hook), not from CI against laptops. See [docs/CI.md](docs/CI.md) and the [example workflow](examples/github-actions-coverage.yml).
 
 ## Try it
 
@@ -189,7 +191,7 @@ kneepad run -- git push --force origin main
 | `kneepad doctor` | Check installation and local setup |
 | `kneepad check <command>` | Analyze a command without running it |
 | `kneepad run -- <command>` | Check and then run a command according to the decision |
-| `kneepad coverage` | Find tool calls the hook never saw |
+| `kneepad coverage` | Find tool calls the hook never saw; `--fail-on` makes it a CI check |
 | `kneepad log` | Show recent decisions |
 | `kneepad verify` | Verify the audit log |
 | `kneepad anchor` | Print a SEQ:HASH checkpoint |
@@ -241,7 +243,7 @@ Run the test suite from a checkout:
 python3 -m unittest discover -s tests
 ~~~
 
-The project currently documents **504 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
+The project currently documents **546 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
 To exercise the installed hook command through your local shell:
 
