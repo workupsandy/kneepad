@@ -428,6 +428,15 @@ def run_doctor(cwd: str) -> List[tuple]:
                               f"{scope} hook starts a program that no longer exists; run kneepad init --target {t} to repoint it"))
         except Exception:
             continue
+    for t, scope in others:
+        try:
+            bad = integrations.fail_open_events(t, scope, cwd)
+        except Exception:
+            continue
+        if bad:
+            items.append((False, "cursor hook fails closed",
+                          f"{scope} hooks.json lacks failClosed: true on {', '.join(bad)}, so Cursor runs the command if the hook "
+                          "crashes or times out; run kneepad init --target cursor to fix it"))
     if claude_ok:
         stale = []
         for scope in ("user", "project"):

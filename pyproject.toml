@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kneepad"
-version = "0.3.9"
+version = "0.3.10"
 description = "A local safety layer for AI coding agents that checks destructive commands, creates selected safety snapshots, and keeps a tamper-evident audit log."
 readme = "README.md"
 requires-python = ">=3.11"

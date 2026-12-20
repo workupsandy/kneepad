@@ -29,6 +29,15 @@ Until the second level is reached for an integration, treat it as unproven in pr
 
 Why "ask" becomes "deny" where the vendor has no ask: if a hook answers something the vendor does not understand, some tools continue the tool call (Codex does, per its docs). Failing open is worse than blocking, so Kneepad answers a hard deny and tells you in the message to run the command yourself if you meant it.
 
+## Cursor notes
+
+Cursor's security team confirmed this guidance for guard hooks (December 2026). Kneepad follows it.
+
+- **Fail closed.** Cursor's default is `failClosed: false`, so if a hook crashes, times out or returns invalid JSON, the command still runs. `kneepad init --target cursor` writes `"failClosed": true` on both `beforeShellExecution` and `beforeMCPExecution`, in `~/.cursor/hooks.json` (user) or `.cursor/hooks.json` (project). Running `init` again sets it on an entry that lacks it, and `kneepad doctor` fails when an installed hook is missing it.
+- **stdout is the response.** Cursor reads stdout as a single JSON object: `{}` for no opinion, `{"permission": "allow"}` or `{"permission": "deny", "user_message": "..."}`. With `failClosed` on, any other text on stdout blocks the action. Kneepad prints exactly one JSON object on stdout and sends warnings and errors to stderr. If you wrap the hook in your own script, send its logs to stderr too.
+- **Windows scripts.** Kneepad's hook is an executable, not a `.ps1`, and on a deny it prints the deny JSON and exits with code 2. Cursor's guidance for a `.ps1` hook is to print the deny JSON and exit 0. If you wrap Kneepad in a `.ps1`, do that. Whether Cursor on Windows honours a deny from the executable form has not been run here.
+- **Check the install.** In Cursor, open View > Output > Hooks. It lists every loaded hook and each time it runs.
+
 ## Known vendor-side limits (not fixable by Kneepad)
 
 - **Cursor** has forum reports of hooks failing open on some malformed responses and of `ask` not stopping a command in sandbox mode. Kneepad only emits well-formed responses and uses `deny`, and installs with `failClosed: true`.

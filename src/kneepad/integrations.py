@@ -12,7 +12,7 @@ import re
 import shutil
 import stat
 import sys
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 from .installer import InstallError, _load, _write_atomic
 from .util import command_is_stale, is_kneepad_hook_command, is_windows, quote_exe
@@ -81,6 +81,10 @@ def _flat_install(path: str, events: Dict[str, dict], top: Dict[str, object]) ->
             refreshed = False
             for e in lst:
                 if _refresh_entry(e, str(entry.get("command") or entry.get("bash") or "")):
+                    refreshed = True
+                # Cursor runs the command anyway when a hook crashes or times out unless failClosed is true.
+                if entry.get("failClosed") is True and _ours(e) and e.get("failClosed") is not True:
+                    e["failClosed"] = True
                     refreshed = True
             stale_fixed = stale_fixed or refreshed
     if not changed and not stale_fixed:
@@ -292,6 +296,27 @@ def is_target_installed(target: str, scope: str, cwd: str) -> bool:
 
 
 TARGETS = ("cursor", "gemini", "codex", "copilot", "cline")
+
+
+def fail_open_events(target: str, scope: str, cwd: str) -> List[str]:
+    """Cursor events whose Kneepad hook would let the command run if the hook crashed or timed out."""
+    if target != "cursor":
+        return []
+    try:
+        data = _load(path_for(target, scope, cwd))
+    except InstallError:
+        return []
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+    bad = []
+    for ev in ("beforeShellExecution", "beforeMCPExecution"):
+        lst = hooks.get(ev)
+        for e in lst if isinstance(lst, list) else []:
+            if _ours(e) and e.get("failClosed") is not True:
+                bad.append(ev)
+                break
+    return bad
 
 
 def stale_target(target: str, scope: str, cwd: str) -> bool:

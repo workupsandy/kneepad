@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.10
+Cursor's security team confirmed how a guard hook should be set up. Kneepad already followed it; this release checks it.
+- New: `kneepad doctor` fails when an installed Cursor hook is missing `failClosed: true`, because Cursor then runs the command
+  if the hook crashes, times out or returns invalid JSON. `kneepad init --target cursor` sets it on an existing entry that lacks it
+  (an entry that already has it is left alone).
+- Docs: a Cursor section in `docs/INTEGRATIONS.md` covering `failClosed`, the one-JSON-object stdout rule, `.ps1` wrappers on
+  Windows and the View > Output > Hooks check.
+- Tests: `tests/test_cursor_contract.py` pins the installed `failClosed`, the single-JSON stdout (including with a bad project
+  config and with garbage input), and the repair and doctor paths.
+- Not changed: on a deny, the Cursor hook still exits 2 with the deny JSON on every OS. Cursor's `.ps1` advice does not apply to an
+  executable hook. Verify on Windows with Cursor before changing it.
+
 ## 0.3.9
 A test pass over 0.3.8 across Python 3.11 to 3.15, Linux, macOS and Windows path shapes, and every supported agent found these.
 Each fix has a regression test in `tests/test_fixes_039.py`, and each of those tests fails without its fix.
