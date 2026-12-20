@@ -26,6 +26,7 @@ from .shellparse import Word
 from .snapshots import SnapshotPlan, estimate_size
 
 _DRIVE = re.compile(r"^[A-Za-z]:(?:[\\/]|$)")
+_MSYS_PATH = re.compile(r"(?i)^/(?:cygdrive/|mnt/)?([a-z])(/.*)?$")
 _EXTS = (".exe", ".cmd", ".bat", ".com", ".ps1", ".vbs", ".msc")
 
 
@@ -192,7 +193,11 @@ def is_registry(p: str) -> bool:
 
 def norm_path(p: str, cwd: str) -> Optional[str]:
     """Absolute, normalised Windows path, or None when it cannot be resolved."""
-    p = p.strip().strip('"').strip("'").replace("/", "\\")
+    p = p.strip().strip('"').strip("'")
+    m = _MSYS_PATH.match(p)
+    if m and looks_windows(cwd):  # Git Bash, MSYS2, Cygwin and WSL spell C:\Users\me as /c/Users/me, /cygdrive/c/... or /mnt/c/...
+        p = m.group(1).upper() + ":" + (m.group(2) or "/")
+    p = p.replace("/", "\\")
     if p.startswith("\\\\?\\") and not p.startswith("\\\\?\\UNC\\"):
         p = p[4:]
     if re.fullmatch(r"[A-Za-z]:", p):
@@ -540,6 +545,12 @@ def az_kneepad_dir() -> str:
     return kneepad_home()
 
 
+_PS_VALUE_OPTS = {
+    "-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-if", "-outputformat", "-of", "-version", "-v",
+    "-configurationname", "-config", "-workingdirectory", "-wd", "-settingsfile", "-custompipename",
+}
+
+
 def _inner_from_ps(rest: List[Tok]) -> Tuple[Optional[str], Optional[str]]:
     """Return (command text, encoded command) for a powershell/pwsh invocation."""
     for i, t in enumerate(rest):
@@ -552,6 +563,17 @@ def _inner_from_ps(rest: List[Tok]) -> Tuple[Optional[str], Optional[str]]:
             return None, rest[i + 1].text if i + 1 < len(rest) else ""
         if s.startswith("-command:") or s.startswith("-c:"):
             return t.text.split(":", 1)[1], None
+    # No -Command: the first word that is not an option is the command, as in `powershell Remove-Item -Recurse C:\x`.
+    # -File runs a script instead, which Kneepad cannot read, so it is left alone (the script path is not a command).
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        s = t.text.lower()
+        if t.quoted or not s.startswith("-"):
+            return " ".join(x.text for x in rest[i:]), None
+        if re.fullmatch(r"-f(?:i|il|ile)?", s):
+            return None, None
+        i += 2 if s in _PS_VALUE_OPTS else 1
     return None, None
 
 

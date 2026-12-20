@@ -243,7 +243,7 @@ Run the test suite from a checkout:
 python3 -m unittest discover -s tests
 ~~~
 
-The project currently documents **568 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
+The project currently documents **602 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
 To exercise the installed hook command through your local shell:
 

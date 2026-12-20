@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.9
+A test pass over 0.3.8 across Python 3.11 to 3.15, Linux, macOS and Windows path shapes, and every supported agent found these.
+Each fix has a regression test in `tests/test_fixes_039.py`, and each of those tests fails without its fix.
+- Fix (fail-open): a command sent as a list, such as Codex's `shell` tool with `["bash", "-lc", "rm -rf ~"]`, was never analysed.
+  It is now joined the way a shell would quote it and checked like any other command. A bare argv such as `["rm", "-rf", "~"]`
+  stays literal, because nothing expands `~` without a shell.
+- Fix (fail-open): tools Kneepad did not recognise by name were allowed in silence even when they carried a command. Codex
+  `shell_command` and `exec_command` (which uses `cmd`), `local_shell`, `container.exec`, VS Code `run_in_terminal` and
+  `runTerminalCommand`, and a payload with no tool name are now treated as shells. Claude Code's `SlashCommand`, `Skill` and
+  `memory` tools carry a `command` that is not a shell command and are left alone. Cursor's `Delete` tool and the other
+  delete tools are now checked as writes. `kneepad coverage` uses the same classification, so a hook call and its transcript line
+  match up.
+- Fix (Windows): `powershell Remove-Item -Recurse -Force C:\Users\me` and `pwsh ...` without `-Command` were not analysed, although
+  that is how PowerShell runs a command given as plain arguments. Options that take a value (`-ExecutionPolicy`, `-WindowStyle`,
+  `-Version` and so on) are skipped; `-File` is still left alone.
+- Fix (Windows): Git Bash, MSYS2 and Cygwin spell `C:\Users\me` as `/c/Users/me` (or `/cygdrive/c/...`, `/mnt/c/...`), and the
+  analyser read it as a folder named `c` inside the project. `rm -rf /c/Users/me` and `rm -rf /c/Windows` were allowed. They are
+  now mapped to the drive path first. From WSL or Cygwin, `rm -rf /mnt/c/Users/me` (a whole Windows profile) now asks.
+- Fix: `git push -f origin HEAD` (and `@`) on a protected branch is denied like `git push -f origin main`; it only asked before.
+  `git push --force --tags` is no longer treated as a push of the current branch.
+- Fix: `rm -rf ~root` and other `~account` spellings are expanded like bash does, so another account's home is no longer
+  treated as a plain relative path. On Linux, `rm -rf /home/other` asks.
+- Fix: `rm${IFS}-rf${IFS}~` (an unquoted `$IFS` standing in for a space) is analysed as `rm -rf ~`.
+- Fix: `mv ~ /tmp/x`, `mv / /tmp/x` and `mv ~/* /tmp/` take the home directory or `/` away as `rm` would, and are denied.
+- Fix (installer): when the Python or virtualenv a hook was installed with is deleted or upgraded, `kneepad init` reported
+  "already-installed" and `kneepad doctor` reported the hook as fine while every call failed. `init` now repoints a hook whose
+  program no longer exists (and leaves a working or variable-based command alone), and `doctor` fails on one. Covers Claude
+  Code, Cursor, Gemini, Codex, Copilot and Cline.
+- Fix (installer): a settings file that is a symlink (dotfile managers such as stow) was replaced by a regular file, leaving the
+  managed copy untouched. The target is now edited in place. The file's permissions are kept instead of being narrowed to 0600.
+  A settings file written with a byte order mark (Notepad) is accepted.
+- Fix: `kneepad coverage` printed "under no files" when it found nothing to read.
+- Not changed, by design: `git push --force-with-lease origin main` is still allowed (it is the documented safer form), and
+  deleting a protected remote branch still asks rather than denies. Code run through `python -c`, `node -e`, base64, brace-built
+  command names and `$(echo rm)` remain outside what a pattern analyser can see (docs/THREAT_MODEL.md, "Out of scope").
+
 ## 0.3.8
 Python 3.14 and 3.15 are supported and tested.
 - New: PyPI classifiers and CI for Python 3.14 and 3.15 (3.15 on the newest build available, non-blocking while it is a pre-release).

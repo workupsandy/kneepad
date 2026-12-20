@@ -15,13 +15,14 @@ Common rules:
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 WRITE_TOOLS = {
     "write", "edit", "multiedit", "notebookedit", "write_file", "replace", "create", "str_replace_editor",
     "str_replace_based_edit_tool", "write_to_file", "replace_in_file", "insert_content", "apply_diff", "edit_file",
-    "create_file",
+    "create_file", "delete", "delete_file", "remove_file",
 }
 SHELL_TOOLS = {"bash", "run_shell_command", "execute_command", "shell", "powershell", "launch-process", "run_terminal_cmd"}
 
@@ -48,6 +49,29 @@ def _dict(v: Any) -> Dict[str, Any]:
     return {}
 
 
+# Tools that take a `command` argument but do not run a shell: Claude Code's slash-command and memory tools.
+_NOT_SHELL = {"slashcommand", "skill", "memory"}
+
+
+def command_text(tin: Dict[str, Any]) -> str:
+    """The shell command carried by a tool input, as text.
+
+    Agents spell it ``command`` or ``cmd`` and send either a string or an argv list (Codex's ``shell`` tool sends
+    ``["bash", "-lc", "..."]``). A list is joined the way a shell would quote it, so ``bash -lc 'rm -rf ~'`` is unwrapped
+    like any other command and an argument that was never a shell word stays literal."""
+    for key in ("command", "cmd"):
+        v = tin.get(key)
+        if isinstance(v, str):
+            if v:
+                return v
+        elif isinstance(v, (list, tuple)):
+            if v:
+                return " ".join(shlex.quote(str(x)) for x in v)
+        elif v not in (None, False, ""):
+            return json.dumps(v)
+    return ""
+
+
 def _classify(tool: str, tin: Dict[str, Any]) -> Optional[str]:
     t = tool.lower()
     if t in SHELL_TOOLS or (t.startswith("bash") and "command" in tin):
@@ -56,6 +80,10 @@ def _classify(tool: str, tin: Dict[str, Any]) -> Optional[str]:
         return "write"
     if t.startswith("mcp") or "__" in t:
         return "mcp"
+    # An unfamiliar tool that carries a command (Codex shell_command and exec_command, VS Code run_in_terminal, a tool whose
+    # name the payload left out) is a shell by another name. Silence there would be a blind spot, not a decision.
+    if t not in _NOT_SHELL and command_text(tin):
+        return "bash"
     return None
 
 
@@ -246,8 +274,8 @@ class GenericAdapter(Adapter):
     supports_ask = False
 
     def parse(self, payload):
-        if isinstance(payload.get("command"), str):
-            return Parsed("bash", "Bash", {"command": payload["command"]}, str(payload.get("cwd") or ""), str(payload.get("session", "")))
+        if command_text(payload):
+            return Parsed("bash", "Bash", {"command": command_text(payload)}, str(payload.get("cwd") or ""), str(payload.get("session", "")))
         path = _path_of(payload)
         if path:
             return Parsed("write", "Write", {"file_path": path}, str(payload.get("cwd") or ""))

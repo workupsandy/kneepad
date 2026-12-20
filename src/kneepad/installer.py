@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import time
 from typing import List
 
-from .util import is_kneepad_hook_command, quote_exe
+from .util import command_is_stale, is_kneepad_hook_command, quote_exe
 
 # PowerShell is Claude Code's separate shell tool (Windows, and opt-in elsewhere). Without it in the matcher the hook is never
 # called for those commands and nothing is checked. `kneepad coverage` is how you notice a gap like that.
@@ -62,7 +63,7 @@ def _retry_sharing(op):
 
 def _load(path: str) -> dict:
     def _read() -> str:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:  # Notepad and some sync tools add a byte order mark
             return fh.read()
 
     try:
@@ -81,13 +82,20 @@ def _load(path: str) -> dict:
 
 
 def _write_atomic(path: str, data: dict) -> None:
+    path = os.path.realpath(path)  # a settings file that is a symlink (dotfile managers) is edited in place, not replaced by a copy
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+    except OSError:
+        mode = None
     fd, tmp = tempfile.mkstemp(prefix=".kneepad-", suffix=".tmp", dir=d)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2)
             fh.write("\n")
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp, mode)  # keep the permissions the user chose (mkstemp makes the file 0600)
         _retry_sharing(lambda: os.replace(tmp, path))
     except Exception:
         try:
@@ -130,6 +138,29 @@ def _refresh_matcher(data: dict) -> bool:
     return changed
 
 
+def _refresh_command(data: dict, command: str) -> bool:
+    """Point our hook at the current program when the one it names has gone (a deleted virtualenv, an upgraded Python)."""
+    changed = False
+    for g in _groups(data):
+        hooks = g.get("hooks")
+        if not isinstance(hooks, list):
+            continue
+        for h in hooks:
+            if _is_ours(h) and command_is_stale(str(h.get("command", ""))) and h.get("command") != command:
+                h["command"] = command
+                changed = True
+    return changed
+
+
+def has_stale_command(path: str) -> bool:
+    try:
+        data = _load(path)
+    except InstallError:
+        return False
+    return any(_is_ours(h) and command_is_stale(str(h.get("command", "")))
+               for g in _groups(data) if isinstance(g.get("hooks"), list) for h in g["hooks"])
+
+
 def is_installed(path: str) -> bool:
     try:
         data = _load(path)
@@ -141,7 +172,8 @@ def is_installed(path: str) -> bool:
 def install(path: str, command: str) -> str:
     data = _load(path)
     if is_installed(path):
-        if _refresh_matcher(data):  # installed by an older Kneepad whose matcher missed a tool
+        refreshed = _refresh_command(data, command)
+        if _refresh_matcher(data) or refreshed:  # installed by an older Kneepad whose matcher missed a tool, or whose program moved
             _retry_sharing(lambda: shutil.copy2(path, path + ".kneepad-bak"))
             _write_atomic(path, data)
             return "updated"

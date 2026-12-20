@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import sys
 from datetime import datetime, timezone
 
@@ -94,6 +95,24 @@ def redact(text: str, limit: int = 4096) -> str:
 
 
 _OURS_RE = re.compile(r"""(?:(?:^|[\s"'/\\&])kneepad(?:\.exe)?|-m\s+kneepad)["']?\s+hook\s+[a-z]+\b""", re.I)
+
+
+def command_is_stale(cmd: str) -> bool:
+    """True when the program a hook command starts no longer exists (a deleted virtualenv, an upgraded Python, a moved install).
+
+    A command that names its program through a variable or ~ cannot be judged here and is never called stale."""
+    try:
+        parts = shlex.split(cmd, posix=not is_windows())
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    exe = parts[0].strip('"').strip("'")
+    if not exe or exe.startswith("~") or "$" in exe or "%" in exe:
+        return False
+    if os.path.isabs(exe) or "/" in exe or "\\" in exe:
+        return not os.path.isfile(exe)
+    return shutil.which(exe) is None
 
 
 def is_kneepad_hook_command(cmd: str) -> bool:

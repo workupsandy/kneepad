@@ -203,7 +203,7 @@ class TestCoverageCommand(CoverageCase):
             tool_use("toolu_ok2", "Bash", {"command": "terraform destroy"}, later, cwd=self.proj),
             tool_use("toolu_blind", "Bash", {"command": "rm -rf /"}, later, cwd=self.proj),
             tool_use("toolu_read", "Read", {"file_path": "/etc/hosts"}, later, cwd=self.proj),
-            tool_use("toolu_other", "SomeNewShellTool", {"command": "ls"}, later, cwd=self.proj),
+            tool_use("toolu_other", "SomeNewShellTool", {"query": "ls"}, later, cwd=self.proj),
         ])
 
     def test_json_report_finds_the_blind_spot_and_what_kneepad_would_have_said(self):

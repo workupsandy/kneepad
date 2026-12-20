@@ -23,7 +23,7 @@ from .config import load_config
 from .engine import Analyzer
 from .hook import handle
 from .integrations import TARGETS, install_target, uninstall_target
-from .installer import InstallError, hook_command, install, installed_matchers, is_installed, settings_path, uninstall, MATCHER
+from .installer import InstallError, has_stale_command, hook_command, install, installed_matchers, is_installed, settings_path, uninstall, MATCHER
 from .rules import load_default_rules, load_rules_text
 from .snapshots import SnapshotError, SnapshotStore
 from .util import kneepad_home, redact
@@ -323,8 +323,9 @@ def cmd_coverage(args) -> int:
     present = sorted({c.agent for c in calls})
     installed = {a: any(cov.hook_matchers(a, d)[1] for d in ({c.cwd for c in calls if c.agent == a} | {os.getcwd()}) if d) for a in present}
     window = "all time" if args.days <= 0 else f"last {args.days:g} days"
-    where = ", ".join(sorted({os.path.dirname(p) for _a, p in pairs})[:3]) or "no files"
-    rep = cov.build_report(verdicts, max(1, args.limit), f"{', '.join(present) or ', '.join(agents)} transcripts under {where} ({window})",
+    where = ", ".join(sorted({os.path.dirname(p) for _a, p in pairs})[:3])
+    label = f"{', '.join(present) or ', '.join(agents)} transcripts " + (f"under {where}" if where else "found: none")
+    rep = cov.build_report(verdicts, max(1, args.limit), f"{label} ({window})",
                            min(starts) if starts else None, installed, allow_tools=args.allow_tool or [], agents_scanned=present)
     if args.write_baseline:
         try:
@@ -416,6 +417,17 @@ def run_doctor(cwd: str) -> List[tuple]:
                   "user" if user_ok else ("project" if proj_ok else "not installed" if any_ok else "not found; run kneepad init --claude-code")))
     for t, scope in others:
         items.append((True, f"{t} hook installed", scope))
+    for scope in ("user", "project"):
+        if has_stale_command(settings_path(scope, cwd)):
+            items.append((False, "Claude Code hook command runs an existing program",
+                          f"{scope} hook starts a program that no longer exists; run kneepad init --claude-code to repoint it"))
+    for t, scope in others:
+        try:
+            if integrations.stale_target(t, scope, cwd):
+                items.append((False, f"{t} hook command runs an existing program",
+                              f"{scope} hook starts a program that no longer exists; run kneepad init --target {t} to repoint it"))
+        except Exception:
+            continue
     if claude_ok:
         stale = []
         for scope in ("user", "project"):

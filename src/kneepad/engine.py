@@ -50,6 +50,8 @@ SYSTEM_PREFIXES = ("/bin", "/sbin", "/usr", "/etc", "/lib", "/lib32", "/lib64", 
                    "/private/var/db", "/private/var/root")
 # Git Bash, MSYS2, Cygwin and WSL expose Windows drives as /c, /mnt/c and so on.
 _MSYS_DRIVE = re.compile(r"(?i)^/(?:mnt/|cygdrive/)?[a-z]/(windows|program files(?: \(x86\))?|programdata|\$recycle\.bin|system volume information)(?:/|$)")
+_IFS_RE = re.compile(r"\$\{IFS\}|\$IFS(?![A-Za-z0-9_])")  # `rm${IFS}-rf${IFS}~`: bash splits an unquoted $IFS into a space
+_WSL_PROFILE = re.compile(r"(?i)^/(?:mnt|cygdrive)/[a-z]/users(?:/[^/]+)?/?$")  # a whole Windows profile seen from WSL or Cygwin
 _MSYS_ROOT = re.compile(r"(?i)^/(?:mnt/|cygdrive/)?[a-z]$")
 CRED_DIRS = (".ssh", ".aws", ".gnupg", ".kube", ".azure", ".config/gcloud", ".docker", ".config/gh", "Library/Keychains")
 CRED_FILE_RE = re.compile(r"^(id_[a-z0-9_]+|credentials|authorized_keys|config|config\.json|.*\.pem|.*\.key|hosts\.yml|.*\.keychain(?:-db)?|.*\.p12|.*\.pfx)$")
@@ -279,7 +281,7 @@ class Analyzer:
         for r in self._raw:
             if re.search(r.match["raw_regex"], text):
                 self.emit(r.id, text[:120])
-        self._walk_command(text)
+        self._walk_command(_IFS_RE.sub(" ", text) if "IFS" in text else text)
         return self._finish(text)
 
     def _tilde(self, path: str) -> str:
@@ -599,6 +601,8 @@ class Analyzer:
         text = w.text
         if w.raw.startswith("~") and (text == "~" or text.startswith("~/")):
             text = self.home + text[1:]
+        elif w.raw.startswith("~") and text.startswith("~") and re.match(r"~[A-Za-z_][\w.-]*(?:/|$)", text):
+            text = os.path.expanduser(text)  # ~root, ~bob: another account's home, which bash expands too
         if not w.has_var:
             return text, False
         return self._expand_text(text)
@@ -645,8 +649,10 @@ class Analyzer:
             pr = self._ci(pref)
             if q == pr or q.startswith(pr + "/"):
                 return "system"
-        if _MSYS_DRIVE.match(p):
+        if _MSYS_DRIVE.match(p) or _WSL_PROFILE.match(p):
             return "system"
+        if self.plat == "linux" and re.fullmatch(r"/home/[^/]+", q) and q != home:
+            return "system"  # another account's whole home directory (the project's own ancestors were caught above)
         if self.plat == "darwin" and q.startswith("/users/") and not (q == home or q.startswith(home + "/")):
             return "system"
         return "normal"
@@ -800,19 +806,24 @@ class Analyzer:
         def is_protected(b: str) -> bool:
             return b in protected or b.startswith("release/")
 
+        def current_branch() -> str:
+            try:
+                r = git(self._git_cwd(pa), "symbolic-ref", "--short", "-q", "HEAD")
+                return r.stdout.strip() if r.returncode == 0 else ""
+            except Exception:
+                return ""
+
         hit: List[str] = []
         for r in refspecs:
             spec = r.lstrip("+")
             dst = spec.split(":", 1)[1] if ":" in spec else spec
             dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
+            if dst in ("HEAD", "@") and ":" not in spec and (force or r.startswith("+")):
+                dst = current_branch() or dst  # `git push -f origin HEAD` pushes the checked-out branch
             if (force or r.startswith("+")) and is_protected(dst):
                 hit.append(dst)
-        if force and not refspecs and "--all" not in pa.flags and "--mirror" not in pa.flags:
-            try:
-                r = git(self._git_cwd(pa), "symbolic-ref", "--short", "-q", "HEAD")
-                cur = r.stdout.strip() if r.returncode == 0 else ""
-            except Exception:
-                cur = ""
+        if force and not refspecs and not ({"--all", "--mirror", "--tags"} & pa.flags):
+            cur = current_branch()
             if cur and is_protected(cur):
                 hit.append(cur)
         if hit:
@@ -964,6 +975,27 @@ class Analyzer:
         for w in words:
             if name == "dd" or not w.text.startswith("-"):
                 self._check_write_word(w, skip_system=name in ("rm", "dd", "shred", "unlink"))
+        if name == "mv":
+            self._check_mv_sources(pa)
+
+    def _check_mv_sources(self, pa: ParsedArgv) -> None:
+        """`mv ~ /tmp/x` and `mv ~/* /tmp/` take the home directory (or /) away exactly as `rm` would, without deleting a byte."""
+        targeted = bool({"-t", "--target-directory"} & set(pa.flag_values))
+        srcs = list(pa.pos_words) if targeted else list(pa.pos_words[:-1])
+        for w in srcs:
+            if w.text.startswith("-"):
+                continue
+            text, dyn = self._expand_word(w)
+            if dyn or not text:
+                continue
+            if w.glob:
+                pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
+                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(os.path.dirname(pat) or "/") == "catastrophic":
+                    self.emit("fs-rm-catastrophic", f"mv {w.raw or w.text}")
+                continue
+            ap = self._abs(text)
+            if self._classify(ap) == "catastrophic":
+                self.emit("fs-rm-catastrophic", f"mv {ap}")
 
     # ----------------------------------------------------------- pipelines
     _APPLESCRIPT_SHELL = re.compile(r'(?is)do\s+shell\s+script\s+"((?:[^"\\]|\\.)*)"')

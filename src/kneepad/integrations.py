@@ -8,13 +8,14 @@ ever touched on uninstall.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import sys
 from typing import Dict, Tuple
 
 from .installer import InstallError, _load, _write_atomic
-from .util import is_kneepad_hook_command, is_windows, quote_exe
+from .util import command_is_stale, is_kneepad_hook_command, is_windows, quote_exe
 
 
 def _exe() -> str:
@@ -33,6 +34,27 @@ def _ours(entry: object) -> bool:
     return is_kneepad_hook_command(c)
 
 
+_CMD_KEYS = ("command", "bash", "powershell")
+
+
+def _refresh_entry(entry: object, command: str) -> bool:
+    """Point one of our hook entries at the current program when the one it names has gone."""
+    if not isinstance(entry, dict) or not _ours(entry):
+        return False
+    changed = False
+    for k in _CMD_KEYS:
+        v = entry.get(k)
+        if isinstance(v, str) and is_kneepad_hook_command(v) and command_is_stale(v) and v != command:
+            entry[k] = command
+            changed = True
+    return changed
+
+
+def _entry_stale(entry: object) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(entry.get(k), str) and is_kneepad_hook_command(entry[k]) and command_is_stale(entry[k]) for k in _CMD_KEYS)
+
+
 def _backup(path: str) -> None:
     if os.path.exists(path):
         shutil.copy2(path, path + ".kneepad-bak")
@@ -47,6 +69,7 @@ def _flat_install(path: str, events: Dict[str, dict], top: Dict[str, object]) ->
     if not isinstance(hooks, dict):
         raise InstallError(f"'hooks' in {path} is not an object; refusing to modify it")
     changed = False
+    stale_fixed = False
     for ev, entry in events.items():
         lst = hooks.setdefault(ev, [])
         if not isinstance(lst, list):
@@ -54,11 +77,17 @@ def _flat_install(path: str, events: Dict[str, dict], top: Dict[str, object]) ->
         if not any(_ours(e) for e in lst):
             lst.append(entry)
             changed = True
-    if not changed:
+        else:
+            refreshed = False
+            for e in lst:
+                if _refresh_entry(e, str(entry.get("command") or entry.get("bash") or "")):
+                    refreshed = True
+            stale_fixed = stale_fixed or refreshed
+    if not changed and not stale_fixed:
         return "already-installed"
     _backup(path)
     _write_atomic(path, data)
-    return "installed"
+    return "installed" if changed else "updated"
 
 
 def _flat_uninstall(path: str) -> str:
@@ -106,6 +135,11 @@ def _nested_install(path: str, event: str, matcher: str, hook: dict) -> str:
         raise InstallError(f"'hooks.{event}' in {path} is not a list; refusing to modify it")
     for g in lst:
         if isinstance(g, dict) and isinstance(g.get("hooks"), list) and any(_ours(h) for h in g["hooks"]):
+            fixed = [_refresh_entry(h, str(hook.get("command", ""))) for h in g["hooks"]]
+            if any(fixed):
+                _backup(path)
+                _write_atomic(path, data)
+                return "updated"
             return "already-installed"
     lst.append({"matcher": matcher, "hooks": [hook]})
     _backup(path)
@@ -202,8 +236,14 @@ def install_target(target: str, scope: str, cwd: str) -> Tuple[str, str]:
             raise InstallError("Cline's hooks are documented for macOS and Linux only; Kneepad does not install them on Windows")
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                if CLINE_MARK in fh.read():
-                    return "already-installed", path
+                text = fh.read()
+            if CLINE_MARK in text:
+                m = re.search(r"^exec (.+)$", text, re.M)
+                if m and command_is_stale(m.group(1)):
+                    with open(path, "w", encoding="utf-8") as fh:
+                        fh.write(_cline_script())
+                    return "updated", path
+                return "already-installed", path
             raise InstallError(f"{path} already exists and is not managed by Kneepad; refusing to overwrite it")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -252,3 +292,28 @@ def is_target_installed(target: str, scope: str, cwd: str) -> bool:
 
 
 TARGETS = ("cursor", "gemini", "codex", "copilot", "cline")
+
+
+def stale_target(target: str, scope: str, cwd: str) -> bool:
+    """True when an installed hook for ``target`` starts a program that no longer exists."""
+    path = path_for(target, scope, cwd)
+    if target == "cline":
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            return False
+        m = re.search(r"^exec (.+)$", text, re.M) if CLINE_MARK in text else None
+        return bool(m and command_is_stale(m.group(1)))
+    try:
+        data = _load(path)
+    except InstallError:
+        return False
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    for v in hooks.values():
+        for e in v if isinstance(v, list) else []:
+            if _entry_stale(e) or (isinstance(e, dict) and isinstance(e.get("hooks"), list) and any(_entry_stale(h) for h in e["hooks"])):
+                return True
+    return False

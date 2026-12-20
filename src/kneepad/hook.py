@@ -22,7 +22,7 @@ import json
 import os
 from typing import List, Optional, Tuple
 
-from .adapters import Adapter, get_adapter
+from .adapters import Adapter, command_text, get_adapter
 from .audit import AuditLog
 from .config import load_config
 from .coverage import ledger_enabled, record_seen
@@ -71,6 +71,8 @@ def _log(audit: AuditLog, payload: dict, tool: str, decision: Decision, snaps: L
 
 def _normalised(parsed) -> dict:
     tin = dict(parsed.tin) if isinstance(parsed.tin, dict) else {}
+    if parsed.kind == "bash":
+        tin["command"] = command_text(tin)
     if parsed.kind == "write" and "file_path" not in tin:
         for k in ("path", "filePath", "notebook_path", "target_file", "filename"):
             if isinstance(tin.get(k), str):
@@ -127,8 +129,7 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
         tin = parsed.tin if isinstance(parsed.tin, dict) else {}
         az = Analyzer(config=cfg, cwd=cwd)
         if parsed.kind == "bash":
-            cmd = tin.get("command", "")
-            decision = az.analyze_shell(cmd if isinstance(cmd, str) else json.dumps(cmd))
+            decision = az.analyze_shell(command_text(tin))
             tool = "Bash"
         elif parsed.kind == "write":
             path = tin.get("file_path") or tin.get("path") or tin.get("filePath") or tin.get("notebook_path") or tin.get("target_file")
