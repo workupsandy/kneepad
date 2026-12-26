@@ -100,9 +100,9 @@ See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for the detailed matrix, host-s
 |---|---|---|---|
 | Command analysis | Supported | Supported; includes macOS-specific commands and paths | Supported; includes cmd.exe and PowerShell syntax |
 | Agent hook installers | Supported | Supported | Supported, except Cline |
-| CI validation | Full suite and end-to-end QA | Full suite and end-to-end QA | Rule examples and platform tests gate the build; full suite and end-to-end QA are informational |
+| CI validation | Full suite and end-to-end QA | Full suite and end-to-end QA | Full suite and end-to-end QA |
 
-The Windows and macOS analyzers include platform-specific logic, but not every path has been exercised by a person using a real agent on that operating system. Windows CI does not run the entire test suite. Treat cross-platform support as tested software with known limitations, not as a guarantee that every host-agent combination behaves identically.
+The Windows and macOS analyzers include platform-specific logic, but not every path has been exercised by a person using a real agent on that operating system. Tests that need POSIX features are skipped on Windows. Treat cross-platform support as tested software with known limitations, not as a guarantee that every host-agent combination behaves identically.
 
 ## Install
 

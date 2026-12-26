@@ -24,7 +24,7 @@ jobs:
   strict:
     name: strict warnings (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    # Windows runs the same gating subset as ci.yml here and the rest is informational, as there.
+    # Windows runs a subset here, for information. ci.yml runs the whole suite on Windows and fails the build on any failure.
     continue-on-error: ${{ matrix.python == '3.15' || matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false

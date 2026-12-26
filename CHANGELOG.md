@@ -22,9 +22,11 @@ Break-it review fixes, each runtime-confirmed before the fix and pinned in `test
   even though they remove group/other write. `chmod 600` and `chmod 644 file` still pass.
 - Fix (fail-open, Windows): `rm -rf ~/*`, `rm -rf $HOME/*`, `rm -rf /c/Users/me/*` and `mv ~/* /tmp/` were allowed, because a
   glob under `C:\Users\me` was joined onto the working directory. They are denied, as on Linux and macOS, and a glob outside the
-  project (`rm -rf ~/old/*`) gets its safety copy again. Pinned in `tests/test_platforms.py`, which gates on Windows.
+  project (`rm -rf ~/old/*`) gets its safety copy again. Pinned in `tests/test_platforms.py`.
 - Faster: a command with tens of thousands of arguments resolves each directory once instead of three times per argument, and a
   long pipeline tests only the rules written for each command. `rm` with 30,000 arguments takes less than half the time.
+- CI: the full test suite and the end-to-end QA now fail the build on Windows too. They only reported before, so the Windows
+  bypass above was found by the tests while the build stayed green.
 
 ## 0.3.10
 Cursor's security team confirmed how a guard hook should be set up. Kneepad already followed it; this release checks it.

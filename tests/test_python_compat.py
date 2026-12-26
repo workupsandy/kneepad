@@ -196,6 +196,18 @@ class TestMetadataAndCI(unittest.TestCase):
         for name in ("ci.yml", "python-compat.yml"):
             self.assertIn("matrix.python == '3.15'", _read(os.path.join(WORKFLOWS, name)), name)
 
+    def test_no_operating_system_is_exempt_from_the_gate(self):
+        """Windows used to be `continue-on-error`, and a fail-open bug its tests had caught was pushed under a green build."""
+        text = _read(os.path.join(WORKFLOWS, "ci.yml"))
+        exemptions = re.findall(r"^\s*continue-on-error:\s*(.+?)\s*$", text, re.M)
+        self.assertEqual(exemptions, ["${{ matrix.python == '3.15' }}"])
+        # The whole suite and the end-to-end QA run unconditionally, not behind an `if:` that leaves an OS out.
+        steps = re.split(r"^      - ", text, flags=re.M)
+        for command in ("run: python tools/ci_run_tests.py\n", "run: python tools/qa_e2e.py"):
+            found = [s for s in steps if command in s]
+            self.assertEqual(len(found), 1, command)
+            self.assertNotIn("if:", found[0])
+
     def test_version_is_the_same_everywhere(self):
         top = re.search(r"^## (\S+)", _read(os.path.join(ROOT, "CHANGELOG.md")), re.M)
         self.assertEqual(self.meta["version"], __version__)

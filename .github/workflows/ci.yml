@@ -8,9 +8,9 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    # The full suite on Windows is informational; the gating subset is below. Python 3.15 is a pre-release build: it runs on every
-    # push so a break shows up early, but it does not fail the workflow. Drop `|| matrix.python == '3.15'` once 3.15 is final.
-    continue-on-error: ${{ matrix.os == 'windows-latest' || matrix.python == '3.15' }}
+    # Every step fails the build on Linux, macOS and Windows alike. Python 3.15 is a pre-release build: it runs on every push so
+    # a break shows up early, but it does not fail the workflow. Drop this line once 3.15 is final.
+    continue-on-error: ${{ matrix.python == '3.15' }}
     strategy:
       fail-fast: false
       matrix:
@@ -33,19 +33,6 @@ jobs:
           python tools/gen_docs.py
           git diff --exit-code
       - name: Tests
-        if: runner.os != 'Windows'
-        run: python tools/ci_run_tests.py
-      - name: Tests (Windows subset, gating)
-        # The platform tests, the rule database examples and the audit tests must pass on Windows.
-        if: runner.os == 'Windows'
-        run: |
-          python tools/ci_run_tests.py -p "test_platforms.py"
-          python tools/ci_run_tests.py -p "test_rules_db.py"
-      - name: Tests (Windows full suite, informational)
-        # Most of the older suite builds POSIX paths and shell scripts. Failures here are listed in an annotation so
-        # they can be ported one by one; they do not fail the job.
-        if: runner.os == 'Windows'
-        continue-on-error: true
         run: python tools/ci_run_tests.py
       - name: Build and smoke-test the wheel
         run: |
@@ -56,7 +43,6 @@ jobs:
           set +e; kneepad check 'terraform destroy -auto-approve'; code=$?; set -e; test $code -eq 20
           python tools/smoke_hook.py
       - name: End-to-end QA of the built wheel (fresh virtualenv, every command)
-        continue-on-error: ${{ runner.os == 'Windows' }}
         run: python tools/qa_e2e.py --spec "dist/*.whl" --quick --report qa-report.json
       - name: Upload QA report
         if: always()
