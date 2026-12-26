@@ -51,6 +51,14 @@ def _strip_and_split(sql: str) -> List[List[Tuple[str, int]]]:
             i = n if j == -1 else j + 1
             continue
         if c == "/" and sql.startswith("/*", i):
+            if sql.startswith("/*!", i):
+                # MySQL versioned comment: the body executes. Skip only the
+                # opener (and optional version digits); the closing */ is
+                # tokenised as operators, which no rule mistakes for keywords.
+                i += 3
+                while i < n and sql[i].isdigit():
+                    i += 1
+                continue
             j = sql.find("*/", i + 2)
             i = n if j == -1 else j + 2
             continue
@@ -107,10 +115,27 @@ def _strip_and_split(sql: str) -> List[List[Tuple[str, int]]]:
 _CLAUSE_END = {"ORDER", "LIMIT", "RETURNING", "OFFSET", "GROUP", "HAVING"}
 
 
+def _factor_is_tautology(f: List[str]) -> bool:
+    while len(f) >= 2 and f[0] == "(" and f[-1] == ")":
+        f = f[1:-1]
+    if tuple(f) in {("TRUE",), ("1",), ("'", "=", "'")}:
+        return True
+    if len(f) == 3 and f[1] in ("=", "<", ">", "<=", ">=", "<>", "!="):
+        a, op, b = f
+        if a == b and op in ("=", "<=", ">="):
+            return True  # id = id, 2 = 2, 'x' = 'x' (quoted form above)
+        try:
+            x, y = float(a), float(b)
+        except ValueError:
+            return False
+        return {"=": x == y, "<": x < y, ">": x > y, "<=": x <= y, ">=": x >= y,
+                "<>": x != y, "!=": x != y}[op]
+    return False
+
+
 def _is_tautology_term(factors: List[List[str]]) -> bool:
-    """True if every AND-factor is trivially true (TRUE, 1, 1 = 1, 'a' = 'a')."""
-    trivially_true = {("TRUE",), ("1",), ("1", "=", "1"), ("'", "=", "'"), ("(", "TRUE", ")"), ("(", "1", "=", "1", ")")}
-    return bool(factors) and all(tuple(f) in trivially_true for f in factors)
+    """True if every AND-factor is trivially true (TRUE, 1, 1 = 1, 2 = 2, id = id)."""
+    return bool(factors) and all(_factor_is_tautology(f) for f in factors)
 
 
 def _has_effective_where(tokens: List[Tuple[str, int]]) -> bool:
@@ -165,8 +190,46 @@ def scan_sql(sql: str) -> List[Tuple[str, str]]:
             continue
         snippet = " ".join(words)[:160]
         head = words[0]
-        # Unwrap "WITH ... DELETE/UPDATE" and EXPLAIN ANALYZE prefixes.
+        # EXPLAIN ANALYZE executes the statement; plain EXPLAIN does not.
+        if head == "EXPLAIN":
+            rest = words[1:]
+            # Skip EXPLAIN options: (ANALYZE, COSTS ...) or bare ANALYZE/VERBOSE.
+            if rest and rest[0] == "(":
+                depth = 0
+                cut = None
+                for k, (t, _d) in enumerate(tokens):
+                    if t == "(":
+                        depth += 1
+                    elif t == ")":
+                        depth -= 1
+                        if depth == 0:
+                            cut = k + 1
+                            break
+                if cut is None or "ANALYZE" not in words[:cut]:
+                    continue
+                tokens = tokens[cut:]
+            elif "ANALYZE" in rest[:3]:
+                cut = words.index("ANALYZE") + 1
+                tokens = tokens[cut:]
+            else:
+                continue
+            # Rebase paren depths so the wrapped statement is top-level.
+            base = tokens[0][1] if tokens else 0
+            tokens = [(t, max(0, d - base)) for t, d in tokens]
+            words = [t for t, _ in tokens]
+            if not words:
+                continue
+            head = words[0]
+        # Data-modifying CTE: WITH x AS (DELETE ... RETURNING *) SELECT ...
+        # The DELETE sits at paren depth 1 and executes regardless of the
+        # outer SELECT, so scan CTE bodies as statements of their own.
         if head == "WITH":
+            for k, (t, d) in enumerate(tokens):
+                if t in ("DELETE", "UPDATE") and d > 0:
+                    body = [(t2, max(0, d2 - d)) for t2, d2 in tokens[k:]]
+                    for kind, _snip in scan_sql(" ".join(t2 for t2, _ in body)):
+                        found.append((kind, snippet))
+                    break
             for k, (t, d) in enumerate(tokens):
                 if d == 0 and t in ("DELETE", "UPDATE", "INSERT", "SELECT"):
                     tokens = tokens[k:]
@@ -183,15 +246,20 @@ def scan_sql(sql: str) -> List[Tuple[str, str]]:
                 found.append((SQL_DROP_ROLE, snippet))
         elif head == "TRUNCATE":
             found.append((SQL_TRUNCATE, snippet))
-        elif head == "DELETE" and len(words) > 1 and words[1] == "FROM":
-            if not _has_effective_where(tokens):
-                found.append((SQL_DELETE_NO_WHERE, snippet))
+        elif head == "DELETE" and len(words) > 1:
+            # DELETE FROM t, and MySQL multi-table DELETE t FROM t / DELETE t.* FROM t.
+            if words[1] == "FROM" or "FROM" in words[1:6]:
+                if not _has_effective_where(tokens):
+                    found.append((SQL_DELETE_NO_WHERE, snippet))
         elif head == "UPDATE":
             if "SET" in words and not _has_effective_where(tokens):
                 found.append((SQL_UPDATE_NO_WHERE, snippet))
         elif head == "ALTER" and len(words) > 2 and words[1] == "TABLE":
             for k in range(len(words) - 1):
-                if words[k] == "DROP" and words[k + 1] == "COLUMN":
+                # DROP COLUMN x and the shorthand DROP x both drop a column;
+                # DROP INDEX/CONSTRAINT/KEY/CHECK/DEFAULT do not.
+                if words[k] == "DROP" and words[k + 1] not in (
+                        "INDEX", "CONSTRAINT", "KEY", "CHECK", "DEFAULT", "PRIMARY", "FOREIGN", "UNIQUE"):
                     found.append((SQL_DROP_COLUMN, snippet))
                     break
     return found

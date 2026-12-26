@@ -77,6 +77,26 @@ def _chmod_is_tightening(mode: str) -> bool:
     return True
 
 
+def _chmod_grants_group_other_read(mode: str) -> bool:
+    """True when a chmod mode may leave group/other able to read or traverse.
+
+    ``chmod 644 ~/.ssh/id_rsa`` is "tightening" only in the write sense; it
+    still exposes a private key.  Symbolic modes that only remove rights
+    (``go-rwx``, ``600``) do not grant anything.
+    """
+    if re.fullmatch(r"[0-7]{3,4}", mode):
+        m = mode[-3:]
+        return bool((int(m[1]) | int(m[2])) & 5)
+    for part in mode.split(","):
+        mm = re.fullmatch(r"([ugoa]*)([-+=])([rwxXst]*)", part)
+        if not mm:
+            return True
+        who, op, perms = mm.groups()
+        if op in "+=" and set(perms) & set("rxX") and (who == "" or set(who) & set("goa")):
+            return True
+    return False
+
+
 HARMLESS_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/full", "/dev/stdout", "/dev/stderr", "/dev/stdin",
                               "/dev/tty", "/dev/random", "/dev/urandom"})
 # Only destructive infrastructure and data rules are escalated by a "production" marker.
@@ -242,6 +262,10 @@ class Analyzer:
         self._seen: set = set()
         self._follow_cd = True
         self._cd_moved = False
+        # Files written by a downloader earlier in this same command. Executing
+        # one later in the command is curl|sh with an extra step, not a script
+        # anyone has read.
+        self._downloaded: set = set()
 
     def emit(self, rule_id: str, detail: str = "", plan: Optional[SnapshotPlan] = None, note: str = "") -> None:
         r = self.by_id[rule_id]
@@ -293,10 +317,25 @@ class Analyzer:
     def analyze_write_path(self, path: str) -> Decision:
         self._reset()
         abs_path = self._abs(self._tilde(path))
+        self._check_write_target(abs_path)
+        return self._finish(abs_path)
+
+    def _check_write_target(self, abs_path: str) -> None:
+        """Protected-write check plus whole-directory targets.
+
+        Write/delete tools name one path; naming home, /, the project root or
+        its .git is never a routine file write, even though none of those is
+        in the protected-file list.
+        """
         reason = self._protected_reason(abs_path)
         if reason:
             self.emit("fs-protected-path-write", f"{abs_path} ({reason})")
-        return self._finish(abs_path)
+            return
+        kind = self._classify(abs_path)
+        if kind == "normal":
+            kind = self._classify(self._resolved(abs_path))
+        if kind in ("catastrophic", "ancestor", "dotgit", "creds", "system"):
+            self.emit("fs-protected-path-write", f"{abs_path} ({kind} path)")
 
     def analyze_mcp(self, tool_name: str, tool_input: object) -> Decision:
         self._reset()
@@ -316,6 +355,15 @@ class Analyzer:
         if re.search(r"redis", lname):
             for _k, s in strings:
                 self._scan_redis_like(s)
+        # Filesystem MCP tools are write/delete tools by another name. Check
+        # every path-like argument, including move destinations, with the
+        # same classification as a native Write/Delete tool.
+        if re.search(r"write|delete|remove|move|rename|edit|create|append|copy", lname):
+            for k, s in strings:
+                leaf = k.split(".")[-1].lower()
+                if leaf in ("path", "file_path", "filepath", "filename", "destination", "dest", "target",
+                            "target_file", "new_path", "source", "src", "old_path") and s:
+                    self._check_write_target(self._abs(self._tilde(s)))
         return self._finish(" ".join(s for _k, s in strings)[:MAX_SRC])
 
     # ------------------------------------------------------------------ finish
@@ -389,10 +437,68 @@ class Analyzer:
             self.cwd = saved_cwd
         winshell.analyze(self, src, depth)
 
+    _CRED_TEXT_RE = re.compile(
+        r"(?i)(\.ssh/|\.aws/|\.gnupg/|\.kube/config|\.config/gcloud|\.config/gh/|\.azure/|\.docker/config"
+        r"|\.env(?:\.[\w-]+)?(?:\s|$|['\"])|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.vault-token\b"
+        r"|id_(?:rsa|ed25519|ecdsa|dsa)\b|hosts\.yml\b|[\w./-]*\.pem\b|[\w./-]*\.key\b|credentials\b)"
+    )
+    _SECRET_VAR_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Za-z0-9_]*\}?")
+    _NET_SENDERS = frozenset({"curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat", "socat"})
+
+    def _sub_names(self, sub: str) -> List[str]:
+        names = []
+        for c in parse(sub):
+            n, _m = strip_wrappers(c.argv)
+            if n:
+                names.append(cmd_name(n[0].text))
+        return names
+
+    def _check_redirect_subs_and_downloads(self, pa: ParsedArgv, cmd: Cmd) -> None:
+        for op, target in cmd.redirects:
+            for sub in target.subs:
+                names = self._sub_names(sub)
+                if pa.name in SHELLS or pa.name in INTERPRETERS:
+                    if any(n in DOWNLOADERS for n in names):
+                        self.emit("net-pipe-to-shell", f"{pa.name} fed by {names[0] if names else 'downloader'} via redirection")
+                if pa.name in DOWNLOADERS and any(n in SHELLS or n in INTERPRETERS for n in names):
+                    self.emit("net-pipe-to-shell", f"{pa.name} output redirected into a shell")
+            if pa.name in DOWNLOADERS and op in (">", ">>", ">|", "&>", "&>>") and target.text and not target.subs:
+                text, dyn = self._expand_word(target)
+                if not dyn:
+                    self._downloaded.add(self._abs(self._tilde(text)))
+            if pa.name in self._NET_SENDERS and op == "<" and self._CRED_TEXT_RE.search(target.text):
+                self.emit("env-and-secrets-exfil", f"{pa.name} stdin from {target.text}"[:160])
+        if pa.name in DOWNLOADERS:
+            for f in ("-o", "--output", "-O", "--output-document", "--output-file"):
+                v = pa.flag_values.get(f)
+                if v and v != "-":
+                    self._downloaded.add(self._abs(self._tilde(v)))
+
+    def _check_exfil_pipe(self, pa: ParsedArgv, cmds: Optional[List[Cmd]], idx: int) -> None:
+        if pa.name in ("echo", "printf") and self._SECRET_VAR_RE.search(" ".join(pa.tokens)):
+            self.emit("env-and-secrets-exfil", f"{pa.name} prints a secret-named variable")
+        if pa.name not in self._NET_SENDERS or cmds is None or idx <= 0 or not cmds[idx].pipe_in:
+            return
+        j = idx - 1
+        while j >= 0:
+            prev = cmds[j]
+            n, _m = strip_wrappers(prev.argv)
+            if prev.argv:
+                # env/printenv are stripped as wrappers, so look at the raw
+                # first word too: `env | curl` dumps the whole environment.
+                pname = cmd_name(prev.argv[0].text)
+                ptext = " ".join(w.text for w in prev.argv)
+                if pname in ("env", "printenv") or self._CRED_TEXT_RE.search(ptext) or self._SECRET_VAR_RE.search(ptext):
+                    self.emit("env-and-secrets-exfil", f"{pname} ... | {pa.name}")
+                    return
+            if not prev.pipe_in:
+                break
+            j -= 1
+
     def _cmd(self, cmds: List[Cmd], idx: int, depth: int) -> None:
         cmd = cmds[idx]
         for op, target in cmd.redirects:
-            if op in (">", ">>", ">|", "&>", "&>>"):
+            if op in (">", ">>", ">|", "&>", "&>>", "<>", ">&"):
                 self._check_redirect(target)
         words = cmd.argv
         if not words:
@@ -416,6 +522,8 @@ class Analyzer:
         pa = parse_argv(norm, meta)
         if pa is None:
             return
+        self._check_redirect_subs_and_downloads(pa, cmd)
+        self._check_exfil_pipe(pa, cmds, idx)
         self._analyze_pa(pa, cmd, cmds, idx, depth)
 
     def _analyze_words(self, words: List[Word], depth: int) -> None:
@@ -453,7 +561,7 @@ class Analyzer:
         text, dyn = self._expand_word(target)
         if dyn or text in ("", "-") or target.glob:
             return
-        new = self._abs(text)
+        new = self._resolved(self._abs(text))
         if os.path.isdir(new) or self._classify(new) != "normal":
             self._cd_moved = self._cd_moved or new != self.cwd
             self.cwd = new
@@ -562,6 +670,33 @@ class Analyzer:
             p = "/" + p.lstrip("/")
         return p
 
+    def _resolve_parent(self, ap: str) -> str:
+        """Resolve symlinks in the parent chain of ``ap``, keeping the final name.
+
+        ``link/*`` and ``sshlink/authorized_keys`` must classify by where they
+        land, not by the innocent-looking alias. The final component is kept
+        lexical so removing a symlink itself is not confused with removing
+        its target.
+        """
+        if winshell.looks_windows(ap):
+            return ap
+        parent, base = os.path.split(ap)
+        if not parent:
+            return ap
+        try:
+            return os.path.join(os.path.realpath(parent), base) if base else os.path.realpath(parent)
+        except (OSError, ValueError):
+            return ap
+
+    def _resolved(self, ap: str) -> str:
+        """Fully resolve an existing path (used for cd targets and write targets)."""
+        if winshell.looks_windows(ap):
+            return ap
+        try:
+            return os.path.realpath(ap)
+        except (OSError, ValueError):
+            return ap
+
     def _lookup(self, name: str) -> Optional[str]:
         if name in self.vars:
             return self.vars[name]
@@ -613,6 +748,17 @@ class Analyzer:
         return s.lower() if self.plat in ("darwin", "win32") else s
 
     def _classify(self, p: str) -> str:
+        kind = self._classify_lexical(p)
+        if kind != "normal":
+            return kind
+        # A symlinked parent can land in home, a credential dir or a system
+        # path while spelling like a project file. Classify where it lands.
+        resolved = self._resolve_parent(p)
+        if resolved != p:
+            return self._classify_lexical(resolved)
+        return kind
+
+    def _classify_lexical(self, p: str) -> str:
         if winshell.looks_windows(p):
             return winshell.classify(p, self.cwd, self.home)
         if p == "/":
@@ -695,7 +841,7 @@ class Analyzer:
             paths = [text]
             if w.glob:
                 pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if recursive and _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(os.path.dirname(pat) or "/") == "catastrophic":
+                if recursive and _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(self._resolved(os.path.dirname(pat) or "/")) == "catastrophic":
                     # `rm -rf ~/*`, `rm -rf /home/*`: whatever the glob matches today, the intent is to wipe the directory.
                     self.emit("fs-rm-catastrophic", w.raw or w.text)
                     continue
@@ -770,7 +916,28 @@ class Analyzer:
                 names.append(toks[i + 1])
             if t == "-delete":
                 has_delete = True
-        safe = bool(names) and all(any(re.fullmatch(p, n) for p in SAFE_FIND_PATTERNS) for n in names)
+        # Negation inverts a safe pattern into "everything except *.pyc".
+        # A safe pattern under /, home or another broad root is still a
+        # filesystem-wide delete. -o between safe patterns stays safe: it is
+        # a union of regenerable names.
+        negated = any(t in ("!", "-not") for t in toks)
+        roots = []
+        for t in toks:
+            if t.startswith("-") or t in ("(", ")", "!", ","):
+                break
+            roots.append(t)
+        broad_root = False
+        for r in roots or ["."]:
+            text, dyn = self._expand_text(self._tilde(r))
+            if dyn:
+                broad_root = True
+                continue
+            ap = self._resolved(self._abs(text))
+            kind = self._classify(ap)
+            if kind in ("catastrophic", "system", "creds") or (kind == "ancestor" and ap != self._resolved(self.cwd)):
+                broad_root = True
+        safe = (bool(names) and not negated and not broad_root
+                and all(any(re.fullmatch(p, n) for p in SAFE_FIND_PATTERNS) for n in names))
         if has_delete and not safe:
             self.emit("fs-find-delete", " ".join(["find"] + toks)[:200])
         words = pa.words[1:]
@@ -814,13 +981,21 @@ class Analyzer:
                 return ""
 
         hit: List[str] = []
+        # --all includes main; --mirror can delete remote main. Both imply a
+        # protected branch even though none is named.
+        if "--mirror" in pa.flags or (force and "--all" in pa.flags):
+            hit.append("main (implied by --mirror/--all)")
+        deleting = "--delete" in pa.flags or "-d" in pa.flags
         for r in refspecs:
             spec = r.lstrip("+")
             dst = spec.split(":", 1)[1] if ":" in spec else spec
             dst = dst[len("refs/heads/"):] if dst.startswith("refs/heads/") else dst
             if dst in ("HEAD", "@") and ":" not in spec and (force or r.startswith("+")):
                 dst = current_branch() or dst  # `git push -f origin HEAD` pushes the checked-out branch
-            if (force or r.startswith("+")) and is_protected(dst):
+            # Deleting main (:main, --delete main) is at least as destructive
+            # as force-pushing it, so it gets the same deny.
+            colon_delete = spec.startswith(":")
+            if (force or r.startswith("+") or colon_delete or deleting) and is_protected(dst):
                 hit.append(dst)
         if force and not refspecs and not ({"--all", "--mirror", "--tags"} & pa.flags):
             cur = current_branch()
@@ -844,6 +1019,19 @@ class Analyzer:
 
     # ----------------------------------------------------- protected writes
     def _protected_reason(self, ap: str) -> Optional[str]:
+        reason = self._protected_reason_lexical(ap)
+        if reason:
+            return reason
+        # sshlink/authorized_keys, or a write through any symlinked parent,
+        # is a write to where the link lands.
+        for cand in (self._resolve_parent(ap), self._resolved(ap)):
+            if cand != ap:
+                reason = self._protected_reason_lexical(cand)
+                if reason:
+                    return reason
+        return None
+
+    def _protected_reason_lexical(self, ap: str) -> Optional[str]:
         if winshell.looks_windows(ap):
             if any(self._config_path_hit(ap, pat) for pat in self.cfg.allow_write_paths):
                 return None
@@ -956,7 +1144,15 @@ class Analyzer:
         elif name in ("chmod", "chown", "chgrp"):
             words = list(pa.pos_words[1:])
             if name == "chmod" and pa.pos and _chmod_is_tightening(pa.pos[0]):
-                words = []  # restricting permissions (e.g. 600, go-rwx) is routine hygiene
+                # Restricting permissions (600, go-rwx) is routine hygiene.
+                # 644/755 on a credential still exposes it for reading, so
+                # those targets keep their protected-path check.
+                if not _chmod_grants_group_other_read(pa.pos[0]):
+                    words = []
+                else:
+                    words = [w for w in words
+                             if self._protected_reason(self._abs(self._tilde(self._expand_word(w)[0]))) 
+                             or self._classify(self._abs(self._tilde(self._expand_word(w)[0]))) in ("creds", "system", "catastrophic")]
         elif name == "dd":
             for t, w in zip(pa.tokens, pa.words[1:]):
                 if t.startswith("of="):
@@ -990,7 +1186,7 @@ class Analyzer:
                 continue
             if w.glob:
                 pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(os.path.dirname(pat) or "/") == "catastrophic":
+                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(self._resolved(os.path.dirname(pat) or "/")) == "catastrophic":
                     self.emit("fs-rm-catastrophic", f"mv {w.raw or w.text}")
                 continue
             ap = self._abs(text)
@@ -1113,6 +1309,8 @@ class Analyzer:
             self.emit("analysis-limit-exceeded", f"nesting deeper than {MAX_DEPTH}")
             return
         ap = self._abs(self._tilde(path))
+        if ap in self._downloaded:
+            self.emit("net-pipe-to-shell", f"downloaded in this command, then executed: {path}")
         try:
             if not os.path.isfile(ap) or os.path.getsize(ap) > MAX_SCRIPT_BYTES:
                 return
@@ -1148,6 +1346,8 @@ class Analyzer:
                 code.append(toks[i + 1])
         code.extend(stdin_texts)
         if not code and pa.pos:
+            if self._abs(self._tilde(pa.pos[0])) in self._downloaded:
+                self.emit("net-pipe-to-shell", f"downloaded in this command, then executed: {pa.pos[0]}")
             script = self._read_text(pa.pos[0], MAX_SCRIPT_BYTES)
             if script is not None:
                 self._script_depth += 1

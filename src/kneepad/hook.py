@@ -129,12 +129,18 @@ def handle(stdin_text: str, home: Optional[str] = None, integration: str = "clau
         tin = parsed.tin if isinstance(parsed.tin, dict) else {}
         az = Analyzer(config=cfg, cwd=cwd)
         if parsed.kind == "bash":
+            raw_cmd = [tin[k] for k in ("command", "cmd") if k in tin]
+            if not raw_cmd or any(v is not None and not isinstance(v, (str, list, tuple)) for v in raw_cmd):
+                # A shell call with no readable command cannot be checked;
+                # fail to ask rather than silently allow. An explicitly
+                # empty/null command runs nothing and stays silent.
+                return out("ask", "Kneepad could not read the shell command from the hook input. Confirm manually.")
             decision = az.analyze_shell(command_text(tin))
             tool = "Bash"
         elif parsed.kind == "write":
-            path = tin.get("file_path") or tin.get("path") or tin.get("filePath") or tin.get("notebook_path") or tin.get("target_file")
+            path = tin.get("file_path") or tin.get("path") or tin.get("filePath") or tin.get("notebook_path") or tin.get("target_file") or tin.get("filename")
             if not isinstance(path, str) or not path:
-                return ad.render("allow", "") if ad.requires_explicit_allow else (0, "")
+                return out("ask", "Kneepad could not read the file path from the hook input. Confirm manually.")
             decision = az.analyze_write_path(path)
             tool = parsed.tool or "Write"
         else:
