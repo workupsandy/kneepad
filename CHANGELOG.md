@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.11
+Break-it review fixes, each runtime-confirmed before the fix and pinned in `tests/test_break_fixes_20261226.py`.
+- Fix (fail-open): symlinked parents bypassed classification. `rm -rf link/*` where `link -> $HOME`,
+  `cd link && rm -rf *`, and writes through `sshlink -> ~/.ssh` now classify by where the link lands.
+- Fix (fail-open): `find . ! -name '*.pyc' -delete` and safe-pattern deletes under `/` or home were allowed.
+  Negation and broad roots now ask; safe patterns in the project still pass.
+- Fix (fail-open): a script downloaded and executed in the same command (`curl -o x.sh URL && sh x.sh`),
+  `bash < <(curl ...)`, `curl ... > >(sh)` and `sh <<< "$(curl ...)"` now ask like `curl | sh`.
+- Fix (fail-open): MCP filesystem write/delete/move/edit tools were not checked. Path arguments now get the
+  same classification as native write/delete tools, including whole-directory targets (home, `/`, project
+  root, `.git`). A hook payload whose command or file path cannot be read now asks instead of allowing.
+- Fix (fail-open): SQL `EXPLAIN ANALYZE DELETE`, data-modifying CTEs, MySQL versioned comments
+  (`/*! DELETE ... */`), multi-table `DELETE t FROM t`, tautologies such as `WHERE 2=2` and `WHERE id=id`,
+  and `ALTER TABLE t DROP email` without `COLUMN` are now caught. Plain `EXPLAIN` still passes.
+- Fix (fail-open): credential exfiltration by pipe or redirect (`cat ~/.ssh/id_rsa | curl -d @- ...`,
+  `env | curl ...`, stdin from a credentials file) and printing secret-named variables now ask.
+- Fix: `git push --force --all`, `git push --mirror`, and deleting a protected branch (`:main`,
+  `--delete main`) are denied like force-pushing it.
+- Fix: `chmod 644 ~/.ssh/id_rsa` and `chmod -R go+r ~/.ssh` now ask; they expose credentials for reading
+  even though they remove group/other write. `chmod 600` and `chmod 644 file` still pass.
+
 ## 0.3.10
 Cursor's security team confirmed how a guard hook should be set up. Kneepad already followed it; this release checks it.
 - New: `kneepad doctor` fails when an installed Cursor hook is missing `failClosed: true`, because Cursor then runs the command
