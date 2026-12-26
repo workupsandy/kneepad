@@ -19,6 +19,7 @@ import fnmatch
 import glob
 import ntpath
 import os
+import posixpath
 import re
 import sys
 from dataclasses import dataclass, field
@@ -682,7 +683,10 @@ class Analyzer:
             n = winshell.norm_path(path, self.cwd)
             if n is not None:
                 return n
-        p = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.cwd, path))
+        # POSIX paths are handled lexically: on a Windows host os.path is
+        # ntpath, which would rewrite /var/... to \var\... and break every
+        # later prefix comparison (e.g. a darwin-simulated analyser in CI).
+        p = posixpath.normpath(path if posixpath.isabs(path) else posixpath.join(self.cwd, path))
         if p.startswith("//"):  # POSIX normpath keeps exactly two leading slashes
             p = "/" + p.lstrip("/")
         return p
@@ -805,11 +809,11 @@ class Analyzer:
             return "catastrophic"
         if cwd == q or cwd.startswith(q + "/"):
             return "ancestor"
-        if os.path.basename(p) == ".git":
+        if posixpath.basename(p) == ".git":
             return "dotgit"
         for d in CRED_DIRS:
-            base = self._ci(os.path.join(home_dir, d))
-            if q == base or (q.startswith(base + "/") and CRED_FILE_RE.match(os.path.basename(p))):
+            base = self._ci(posixpath.join(home_dir, d))
+            if q == base or (q.startswith(base + "/") and CRED_FILE_RE.match(posixpath.basename(p))):
                 return "creds"
         for pref in SYSTEM_PREFIXES:
             pr = self._ci(pref)
@@ -1072,14 +1076,14 @@ class Analyzer:
                 return None
         c = self._ci(ap)
         for rel in PROTECTED_HOME_DIRS:
-            base = self._ci(os.path.join(home, rel))
+            base = self._ci(posixpath.join(home, rel))
             if c == base or c.startswith(base + "/"):
                 return f"protected directory ~/{rel}"
         sb = self._ci(self._unpriv(kneepad_home()))
         if c == sb or c.startswith(sb + "/"):
             return "Kneepad's own state"
         for rel in PROTECTED_HOME_FILES:
-            if c == self._ci(os.path.join(home, rel)):
+            if c == self._ci(posixpath.join(home, rel)):
                 return f"protected file ~/{rel}"
         for pref in SYSTEM_PREFIXES:
             pr = self._ci(pref)
@@ -1092,7 +1096,7 @@ class Analyzer:
                 return f"{pair[0]}/{pair[1]}"
             if parts[i] == ".claude" and parts[i + 1] in ("settings.json", "settings.local.json"):
                 return "agent settings"
-        base = os.path.basename(ap)
+        base = posixpath.basename(ap)
         if base == ".kneepad.toml":
             return "Kneepad project config"
         if re.match(r"^\.env(\.[A-Za-z0-9_-]+)?$", base) and not base.endswith(ENV_EXAMPLE_SUFFIXES):
@@ -1114,18 +1118,27 @@ class Analyzer:
                 q = ntpath.join(self.cwd, q)
             q, a = ntpath.normcase(ntpath.normpath(q)), ntpath.normcase(ntpath.normpath(ap))
             return fnmatch.fnmatchcase(a, q) or a == q or a.startswith(q.rstrip("\\") + "\\")
-        p = os.path.expanduser(pat)
-        p = p if os.path.isabs(p) else os.path.join(self.cwd, p)
-        aps = [ap]
-        ps = [p]
-        try:
-            ra, rp = os.path.realpath(ap), os.path.realpath(p.rstrip("/") or "/")
-            if ra != ap:
-                aps.append(ra)
-            if rp != p.rstrip("/"):
-                ps.append(rp)
-        except (OSError, ValueError):
-            pass
+        # Lexical POSIX handling (see _abs): host os.path on Windows would
+        # rewrite separators, and expanduser/realpath would leak the host
+        # filesystem into a simulated-platform analyser.
+        if pat == "~" or pat.startswith("~/"):
+            p = self.home + pat[1:]
+        elif pat.startswith("~") and self.plat == sys.platform:
+            p = os.path.expanduser(pat)
+        else:
+            p = pat
+        p = p if posixpath.isabs(p) else posixpath.join(self.cwd, p)
+        aps = [ap, self._unpriv(ap)]
+        ps = [p, self._unpriv(p)]
+        if self.plat == sys.platform:
+            try:
+                ra, rp = os.path.realpath(ap), os.path.realpath(p.rstrip("/") or "/")
+                if ra != ap:
+                    aps.append(ra)
+                if rp != p.rstrip("/"):
+                    ps.append(rp)
+            except (OSError, ValueError):
+                pass
         for a in aps:
             for q in ps:
                 if fnmatch.fnmatch(a, q) or a == q or a.startswith(q.rstrip("/") + "/"):
