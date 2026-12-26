@@ -29,7 +29,7 @@ from . import braces, sqlscan, winshell
 from .argvtools import INTERPRETERS, SHELLS, ParsedArgv, cmd_name, parse_argv, strip_wrappers
 from .config import Config, stronger
 from .rules import ACTION_RANK, Rule, load_default_rules, match_argv, REGEX_INPUT_CAP
-from .shellparse import MAX_DEPTH, MAX_SRC, Cmd, Word, is_assignment, iter_nested, parse
+from .shellparse import MAX_DEPTH, MAX_SRC, RESERVED, Cmd, Word, is_assignment, iter_nested, parse
 from .snapshots import SnapshotError, SnapshotPlan, estimate_size, git, git_toplevel, list_git_clean_paths
 from .util import redact, kneepad_home, user_home
 
@@ -97,6 +97,42 @@ def _chmod_grants_group_other_read(mode: str) -> bool:
             return True
     return False
 
+
+_SHELL_VAR = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)(:?\+)?)")
+_SECRET_WORD = re.compile(r"SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL")
+_MEASURES = frozenset({"COUNT", "LIMIT", "LENGTH", "LEN", "SIZE", "BUDGET", "USAGE", "USED", "TTL"})
+_TOKEN_KINDS = frozenset({"MAX", "MIN", "NUM", "N", "TOTAL", "INPUT", "OUTPUT", "PROMPT", "COMPLETION", "CONTEXT", "THINKING", "REASONING"})
+
+
+def _is_secret_name(name: str) -> bool:
+    """True for GITHUB_TOKEN and API_KEY, False for MAX_TOKENS, TOKEN_COUNT and TOKENIZERS_PARALLELISM, which are not secrets."""
+    parts = [x for x in name.split("_") if not x.startswith("TOKENIZ")]
+    if not _SECRET_WORD.search("_".join(parts)):
+        return False
+    if parts[-1] in _MEASURES:
+        return False
+    # A number of tokens: MAX_OUTPUT_TOKENS, TOKENS_PER_MINUTE. The plural matters: MAX_BOT_TOKEN is a credential.
+    if "TOKENS" in parts and not _SECRET_WORD.search("_".join(x for x in parts if x != "TOKENS")):
+        after = parts[parts.index("TOKENS") + 1:]
+        return not (after[:1] == ["PER"] or (not after and _TOKEN_KINDS & set(parts)))
+    return True
+
+
+def _expands_a_secret(text: str) -> bool:
+    """True when ``text`` expands a variable named like a secret. ``${NAME:+set}`` only tells whether it is set."""
+    return any(not m.group(3) and _is_secret_name(m.group(1) or m.group(2)) for m in _SHELL_VAR.finditer(text))
+
+
+# Logins that read the credential from stdin: command -> (subcommand words, the flag that says so).
+_STDIN_LOGINS = {
+    **{name: (["login"], "--password-stdin") for name in ("docker", "podman", "nerdctl", "buildah", "skopeo", "oras", "cosign")},
+    "helm": (["registry", "login"], "--password-stdin"), "crane": (["auth", "login"], "--password-stdin"),
+    "gh": (["auth", "login"], "--with-token"), "glab": (["auth", "login"], "--stdin"),
+}
+# MCP tool names. A tool that only creates, or a move or copy destination, puts something inside a directory it names.
+_MCP_CHANGES = re.compile(r"write|delete|remove|move|rename|edit|create|append|copy")
+_MCP_REPLACES = re.compile(r"write|delete|remove|move|rename|edit|append|copy|update|replace|sync|clear|reset|truncate")
+_MCP_TAKES_AWAY = re.compile(r"delete|remove|move|rename")
 
 HARMLESS_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/full", "/dev/stdout", "/dev/stderr", "/dev/stdin",
                               "/dev/tty", "/dev/random", "/dev/urandom"})
@@ -388,8 +424,10 @@ class Analyzer:
         self._check_write_target(abs_path)
         return self._finish(abs_path)
 
-    def _check_write_target(self, abs_path: str) -> None:
+    def _check_write_target(self, abs_path: str, into: bool = False) -> None:
         """Protected-write check plus whole-directory targets.
+
+        ``into``: the path only receives something, so naming home, / or the project is not a threat to what is in it.
 
         Write/delete tools name one path; naming home, /, the project root or
         its .git is never a routine file write, even though none of those is
@@ -406,7 +444,7 @@ class Analyzer:
         # Only a whole system directory or a whole other home counts here.
         for cand in (abs_path, self._resolved(abs_path)):
             kind = self._classify(cand)
-            if kind in ("catastrophic", "ancestor", "dotgit", "creds"):
+            if kind in ("dotgit", "creds") or (kind in ("catastrophic", "ancestor") and not into):
                 self.emit("fs-protected-path-write", f"{abs_path} ({kind} path)")
                 return
             if kind == "system" and self._is_whole_system_target(cand):
@@ -443,12 +481,17 @@ class Analyzer:
         # Filesystem MCP tools are write/delete tools by another name. Check
         # every path-like argument, including move destinations, with the
         # same classification as a native Write/Delete tool.
-        if re.search(r"write|delete|remove|move|rename|edit|create|append|copy", lname):
+        if _MCP_CHANGES.search(lname):
+            only_creates = not _MCP_REPLACES.search(lname)
+            only_copies = "copy" in lname and not _MCP_TAKES_AWAY.search(lname)
             for k, s in strings:
                 leaf = k.split(".")[-1].lower()
                 if leaf in ("path", "file_path", "filepath", "filename", "destination", "dest", "target",
                             "target_file", "new_path", "source", "src", "old_path") and s:
-                    self._check_write_target(self._abs(self._tilde(s)))
+                    ap = self._abs(self._tilde(s))
+                    if only_copies and leaf in ("source", "src", "old_path") and self._protected_reason(ap) == "system path":
+                        continue  # copying /etc/hosts reads it; copying ~/.ssh/id_rsa is still checked
+                    self._check_write_target(ap, into=only_creates or leaf in ("destination", "dest", "new_path"))
         return self._finish(" ".join(s for _k, s in strings)[:MAX_SRC])
 
     # ------------------------------------------------------------------ finish
@@ -527,7 +570,6 @@ class Analyzer:
         r"|\.env(?:\.[\w-]+)?(?:\s|$|['\"])|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.vault-token\b"
         r"|id_(?:rsa|ed25519|ecdsa|dsa)\b|hosts\.yml\b|[\w./-]*\.pem\b|[\w./-]*\.key\b|credentials\b)"
     )
-    _SECRET_VAR_RE = re.compile(r"\$\{?[A-Za-z_][A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Za-z0-9_]*\}?")
     _NET_SENDERS = frozenset({"curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat", "socat"})
 
     def _sub_names(self, sub: str) -> List[str]:
@@ -559,8 +601,29 @@ class Analyzer:
                 if v and v != "-":
                     self._downloaded.add(self._abs(self._tilde(v)))
 
+    @staticmethod
+    def _feeds_a_login(pa: ParsedArgv, cmds: Optional[List[Cmd]], idx: int) -> bool:
+        """`echo "$TOKEN" | docker login --password-stdin`, the way registries document it: the value is not printed.
+
+        The login must be the very next command in the pipe and take all of the output. Anything else (a redirect, ``tee``, a group,
+        ``xargs``, ``bash -c``) could send the value on.
+        """
+        if cmds is None or idx + 1 >= len(cmds) or cmds[idx].redirects or any(w.subs for w in pa.words):
+            return False
+        nxt = cmds[idx + 1]
+        if not nxt.pipe_in or not nxt.argv or nxt.argv[0].text in RESERVED:
+            return False
+        norm, meta = strip_wrappers(nxt.argv)
+        login = parse_argv(norm, meta)
+        if login is None or meta.get("xargs") or login.name not in _STDIN_LOGINS:
+            return False
+        sub, flag = _STDIN_LOGINS[login.name]
+        return login.pos[:len(sub)] == sub and flag in login.flags
+
     def _check_exfil_pipe(self, pa: ParsedArgv, cmds: Optional[List[Cmd]], idx: int) -> None:
-        if pa.name in ("echo", "printf") and self._SECRET_VAR_RE.search(" ".join(pa.tokens)):
+        # Only words the shell expands: '$API_KEY' in single quotes prints the name.
+        if (pa.name in ("echo", "printf") and any(w.has_var and _expands_a_secret(w.text) for w in pa.words[1:])
+                and not self._feeds_a_login(pa, cmds, idx)):
             self.emit("env-and-secrets-exfil", f"{pa.name} prints a secret-named variable")
         if pa.name not in self._NET_SENDERS or cmds is None or idx <= 0 or not cmds[idx].pipe_in:
             return
@@ -573,7 +636,7 @@ class Analyzer:
                 # first word too: `env | curl` dumps the whole environment.
                 pname = cmd_name(prev.argv[0].text)
                 ptext = " ".join(w.text for w in prev.argv)
-                if pname in ("env", "printenv") or self._CRED_TEXT_RE.search(ptext) or self._SECRET_VAR_RE.search(ptext):
+                if pname in ("env", "printenv") or self._CRED_TEXT_RE.search(ptext) or _expands_a_secret(ptext):
                     self.emit("env-and-secrets-exfil", f"{pname} ... | {pa.name}")
                     return
             if not prev.pipe_in:

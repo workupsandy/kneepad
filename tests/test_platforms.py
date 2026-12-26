@@ -382,8 +382,8 @@ class TestMsysAndWsl(unittest.TestCase):
 
 
 class TestWindowsGlobTargets(unittest.TestCase):
-    """0.3.11 joined ``C:\\Users\\me/*`` onto the working directory (posixpath does not call it absolute), so wiping a Windows
-    home through a glob was allowed."""
+    """A 0.3.11 draft joined ``C:\\Users\\me/*`` onto the working directory (posixpath does not call it absolute), so wiping a
+    Windows home through a glob was allowed. 0.3.10 did the same for ``/c/Users/me/*`` on Python 3.13 and later."""
 
     WIPES = ("rm -rf ~/*", "rm -rf $HOME/*", "rm -rf ${HOME}/*", 'rm -rf "$HOME"/*', "rm -rf ~/.*", "rm -rf ~/.[a-z]*", "rm -rf ~/?*",
              "rm -rf ~/*/", "rm -rf ~/{*,.*}", "rm -rf ~/proj/../*", "rm -rf /*", "rm -rf /home/*", "rm -rf /c/*", "rm -rf /c/Users/*",

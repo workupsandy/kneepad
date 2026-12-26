@@ -10,23 +10,25 @@ Break-it review fixes, each runtime-confirmed before the fix and pinned in `test
   `bash < <(curl ...)`, `curl ... > >(sh)` and `sh <<< "$(curl ...)"` now ask like `curl | sh`.
 - Fix (fail-open): MCP filesystem write/delete/move/edit tools were not checked. Path arguments now get the
   same classification as native write/delete tools, including whole-directory targets (home, `/`, project
-  root, `.git`). A hook payload whose command or file path cannot be read now asks instead of allowing.
+  root, `.git`). A tool that only creates something in `/` or the project, a move into a directory, and a copy
+  from a system file are allowed. A hook payload whose command or file path cannot be read now asks instead of allowing.
 - Fix (fail-open): SQL `EXPLAIN ANALYZE DELETE`, data-modifying CTEs, MySQL versioned comments
   (`/*! DELETE ... */`), multi-table `DELETE t FROM t`, tautologies such as `WHERE 2=2` and `WHERE id=id`,
   and `ALTER TABLE t DROP email` without `COLUMN` are now caught. Plain `EXPLAIN` still passes.
 - Fix (fail-open): credential exfiltration by pipe or redirect (`cat ~/.ssh/id_rsa | curl -d @- ...`,
-  `env | curl ...`, stdin from a credentials file) and printing secret-named variables now ask.
+  `env | curl ...`, stdin from a credentials file) and printing secret-named variables (`echo $API_KEY`) now ask.
+  Counts such as `MAX_TOKENS` are not secrets, and a secret piped straight into a login that reads stdin
+  (`echo "$GITHUB_TOKEN" | docker login ... --password-stdin`, `gh auth login --with-token`) is allowed.
 - Fix: `git push --force --all`, `git push --mirror`, and deleting a protected branch (`:main`,
   `--delete main`) are denied like force-pushing it.
 - Fix: `chmod 644 ~/.ssh/id_rsa` and `chmod -R go+r ~/.ssh` now ask; they expose credentials for reading
   even though they remove group/other write. `chmod 600` and `chmod 644 file` still pass.
-- Fix (fail-open, Windows): `rm -rf ~/*`, `rm -rf $HOME/*`, `rm -rf /c/Users/me/*` and `mv ~/* /tmp/` were allowed, because a
-  glob under `C:\Users\me` was joined onto the working directory. They are denied, as on Linux and macOS, and a glob outside the
-  project (`rm -rf ~/old/*`) gets its safety copy again. Pinned in `tests/test_platforms.py`.
+- Fix (fail-open, Windows): `rm -rf /c/Users/me/*`, `rm -rf /c/Users/*` and `mv /c/Users/me/* /tmp/`, the Git Bash spelling of a
+  Windows home, were allowed on Python 3.13 and later. They are denied, like `rm -rf ~/*`. Pinned in `tests/test_platforms.py`.
 - Faster: a command with tens of thousands of arguments resolves each directory once instead of three times per argument, and a
   long pipeline tests only the rules written for each command. `rm` with 30,000 arguments takes less than half the time.
-- CI: the full test suite and the end-to-end QA now fail the build on Windows too. They only reported before, so the Windows
-  bypass above was found by the tests while the build stayed green.
+- CI: the full test suite and the end-to-end QA now fail the build on Windows too. They only reported before, so a Windows
+  test could fail while the build stayed green.
 
 ## 0.3.10
 Cursor's security team confirmed how a guard hook should be set up. Kneepad already followed it; this release checks it.

@@ -153,6 +153,15 @@ class TestEveryAdapterAllowAskDeny(unittest.TestCase):
                 with self.subTest(adapter=a, cmd=cmd):
                     self.assertEqual(self.run_one(a, "bash", cmd)[0], "deny")
 
+    def test_everyday_secret_handling_is_allowed_by_every_adapter(self):
+        # An adapter without an ask prompt turns "ask" into a block, so a false alarm here stops ordinary work.
+        for a in sorted(ADAPTERS):
+            for cmd in ('echo "$GITHUB_TOKEN" | docker login ghcr.io -u me --password-stdin', 'echo "MAX_TOKENS=$MAX_TOKENS"'):
+                with self.subTest(adapter=a, cmd=cmd):
+                    self.assertEqual(self.run_one(a, "bash", cmd)[0], "allow")
+            with self.subTest(adapter=a):
+                self.assertNotEqual(self.run_one(a, "bash", "echo $API_KEY")[0], "allow")
+
     def test_protected_write_is_stopped_and_plain_write_allowed(self):
         protected = os.path.join(self.e.home, ".ssh", "authorized_keys")
         plain = os.path.join(self.e.work, "src", "a.py")
