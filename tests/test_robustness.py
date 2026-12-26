@@ -1,7 +1,9 @@
+import os
 import random
 import shlex
 import time
 import unittest
+from unittest import mock
 
 from helpers import IsolatedCase
 
@@ -33,12 +35,58 @@ class TestRobustness(IsolatedCase):
     def test_pathological_inputs_are_fast(self):
         cases = ["(" * 5000, "$(" * 3000, "'" * 20000, '"' * 20001, "a|" * 20000 + "b", "&&".join(["ls"] * 4000),
                  "echo " + "$(" * 200 + ")" * 200, "x=" + "$x" * 5000, "<<EOF\n" * 500, "\\" * 100000, "`" * 9999,
-                 "rm " + "a " * 30000, ";" * 50000, "{" * 10000, "bash -c " + "'" * 5000]
+                 "rm " + "a " * 30000, ";" * 50000, "{" * 10000, "bash -c " + "'" * 5000,
+                 # Many different paths, and the other commands that check every argument.
+                 "rm -rf " + " ".join(f"d{i % 50}/f{i}" for i in range(30000)), "chmod -R 755 " + "a " * 30000,
+                 "mv " + "a " * 30000, "tee " + "a " * 30000, "|".join(f"c{i}" for i in range(20000))]
         for c in cases:
             t = time.time()
             d = self.decide(c)
             self.assertIn(d.action, ("allow", "ask", "deny"))
             self.assertLess(time.time() - t, 5, c[:30])
+
+    def test_symlinks_are_resolved_once_per_directory_not_once_per_argument(self):
+        """The timing test above depends on the machine; this one does not. Resolving a path walks every parent directory,
+        which is what made `rm` with 30,000 arguments take more than five seconds on a macOS runner."""
+        real = os.path.realpath
+        for name in ("rm", "rm -rf", "mv", "tee", "chmod 644"):
+            with self.subTest(name=name), mock.patch("os.path.realpath", side_effect=real) as calls:
+                self.decide(name + " " + " ".join(f"d{i % 5}/f{i}" for i in range(1000)))
+                self.assertLess(calls.call_count, 60)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_fast_resolution_agrees_with_realpath(self):
+        self.write("real/deep/file", base=self.home)
+        links = {"link": self.home, "filelink": os.path.join(self.home, "real", "deep", "file"), "rel": "../home/real",
+                 "chain": "link", "loop": "loop", "loop_a": "loop_b", "loop_b": "loop_a", "dangling": "/no/such/place"}
+        for name, target in links.items():
+            os.symlink(target, os.path.join(self.proj, name))
+        tails = ["", "/x", "/real", "/real/deep/file", "/real/deep/file/under", "/deep", "/deep/new/one"]
+        az = self.analyzer()
+        for name in [*links, "plain", "missing/dir"]:
+            for tail in tails:
+                p = os.path.join(self.proj, name) + tail
+                with self.subTest(path=name + tail):
+                    self.assertEqual(az._resolved(p), os.path.realpath(p))
+                    parent, base = os.path.split(p)
+                    self.assertEqual(az._resolve_parent(p), os.path.join(os.path.realpath(parent), base))
+        self.assertEqual(az._resolved("/"), "/")
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlinks")
+    def test_a_link_created_between_two_commands_is_seen(self):
+        az = self.analyzer()
+        self.assertEqual(az.analyze_shell("rm -rf later/*").action, "allow")
+        os.symlink(self.home, os.path.join(self.proj, "later"))
+        self.assertEqual(az.analyze_shell("rm -rf later/*").action, "deny")
+        self.assertEqual(az.analyze_shell("rm -rf " + "a " * 3000 + "later/*").action, "deny")
+
+    def test_one_dangerous_argument_among_thousands_is_still_found(self):
+        filler = " ".join(f"f{i}" for i in range(3000))
+        for bad in ("/", "~", "~/*", "$HOME"):
+            for cmd in (f"rm -rf {filler} {bad}", f"rm -rf {bad} {filler}", f"rm -rf {filler} {bad} {filler}"):
+                with self.subTest(bad=bad):
+                    self.assertEqual(self.decide(cmd).action, "deny")
+        self.assertIn("fs-protected-path-write", self.rule_ids(f"tee {filler} ~/.ssh/authorized_keys {filler}"))
 
     def test_binary_and_unicode_inputs(self):
         for s in ["\x00rm -rf /", "ls \udcff", "echo 日本語 🚀", "rm -rf /\u200b", "r\u200bm -rf /", "\ufeffrm -rf /", "rm\u00a0-rf\u00a0/"]:

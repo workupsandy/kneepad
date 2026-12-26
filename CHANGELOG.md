@@ -20,6 +20,11 @@ Break-it review fixes, each runtime-confirmed before the fix and pinned in `test
   `--delete main`) are denied like force-pushing it.
 - Fix: `chmod 644 ~/.ssh/id_rsa` and `chmod -R go+r ~/.ssh` now ask; they expose credentials for reading
   even though they remove group/other write. `chmod 600` and `chmod 644 file` still pass.
+- Fix (fail-open, Windows): `rm -rf ~/*`, `rm -rf $HOME/*`, `rm -rf /c/Users/me/*` and `mv ~/* /tmp/` were allowed, because a
+  glob under `C:\Users\me` was joined onto the working directory. They are denied, as on Linux and macOS, and a glob outside the
+  project (`rm -rf ~/old/*`) gets its safety copy again. Pinned in `tests/test_platforms.py`, which gates on Windows.
+- Faster: a command with tens of thousands of arguments resolves each directory once instead of three times per argument, and a
+  long pipeline tests only the rules written for each command. `rm` with 30,000 arguments takes less than half the time.
 
 ## 0.3.10
 Cursor's security team confirmed how a guard hook should be set up. Kneepad already followed it; this release checks it.

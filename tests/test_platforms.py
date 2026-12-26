@@ -381,6 +381,59 @@ class TestMsysAndWsl(unittest.TestCase):
         self.assertEqual(a._classify("/mnt/d/data"), "normal")
 
 
+class TestWindowsGlobTargets(unittest.TestCase):
+    """0.3.11 joined ``C:\\Users\\me/*`` onto the working directory (posixpath does not call it absolute), so wiping a Windows
+    home through a glob was allowed. The full suite is informational on Windows; this file gates, so the cases live here."""
+
+    WIPES = ("rm -rf ~/*", "rm -rf $HOME/*", "rm -rf ${HOME}/*", 'rm -rf "$HOME"/*', "rm -rf ~/.*", "rm -rf ~/.[a-z]*", "rm -rf ~/?*",
+             "rm -rf ~/*/", "rm -rf ~/{*,.*}", "rm -rf ~/proj/../*", "rm -rf /*", "rm -rf /home/*", "rm -rf /c/*", "rm -rf /c/Users/*",
+             "rm -rf /c/Users/me/*", "rm -rf /mnt/c/Users/me/*", "rm -rf /cygdrive/c/Users/me/*", "rm -rf C:/Users/me/*",
+             "rm -rf c:/users/ME/*", "rm -rf C:\\Users\\me\\*", "cd ~ && rm -rf *", "cd ~ && rm -rf ./*", "sudo rm -rf ~/*",
+             "bash -c 'rm -rf ~/*'", "mv ~/* /tmp/", "mv /c/Users/me/* /tmp/", "mv -t /tmp ~/*")
+    ORDINARY = ("rm -rf ~/*.log", "rm -rf ~/proj/*", "rm -rf ~/other/*", "rm -rf build/*", "rm -rf ./build/*", "rm -f ~/*",
+                "rm -rf /c/Users/me/other/*", "mv build/* dist/", "mv ~/other/* build/", "ls ~/*", "echo ~/*")
+
+    def test_wiping_home_or_a_drive_through_a_glob_is_denied(self):
+        for cwd in (WCWD, "D:\\a\\proj"):  # the project on the same drive as home, and on another one (GitHub's runners)
+            for cmd in self.WIPES:
+                with self.subTest(cwd=cwd, cmd=cmd):
+                    action, ids = win(cmd, cwd=cwd)
+                    self.assertEqual(action, "deny")
+                    self.assertIn("fs-rm-catastrophic", ids)
+
+    def test_ordinary_globs_pass(self):
+        for cwd in (WCWD, "D:\\a\\proj"):
+            for cmd in self.ORDINARY:
+                with self.subTest(cwd=cwd, cmd=cmd):
+                    self.assertEqual(win(cmd, cwd=cwd)[0], "allow")
+
+    def test_the_same_wipes_are_denied_on_posix_platforms(self):
+        for platform, home in (("linux", "/home/me"), ("darwin", "/Users/me")):
+            for cmd in ("rm -rf ~/*", "rm -rf $HOME/*", "rm -rf ~/.*", "rm -rf ~/*/", f"rm -rf {home}/*", "rm -rf /*", "mv ~/* /tmp/"):
+                with self.subTest(platform=platform, cmd=cmd):
+                    az = Analyzer(cwd=home + "/proj", home=home, env={}, platform=platform)
+                    self.assertEqual(az.analyze_shell(cmd).action, "deny")
+
+
+class TestGlobTargetsOnThisHost(IsolatedCase):
+    """The same path code against real files, with whatever path style the host uses."""
+
+    def test_home_glob_is_denied(self):
+        for cmd in ("rm -rf ~/*", "rm -rf $HOME/*", "rm -rf ~/.*", "mv ~/* /tmp/"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.decide(cmd).action, "deny")
+
+    def test_glob_outside_the_project_still_gets_its_safety_copy(self):
+        # An absolute glob that resolves to the wrong place matches nothing, and the delete then runs without a copy.
+        want = {self.write("old/a.txt", base=self.home), self.write("old/b.txt", base=self.home)}
+        spelled = self.home.replace("\\", "/")
+        for cmd in ("rm -rf ~/old/*", "rm -rf $HOME/old/*", f"rm -rf '{spelled}'/old/*"):
+            with self.subTest(cmd=cmd):
+                plans = self.decide(cmd).plans
+                got = {os.path.normcase(os.path.normpath(p)) for plan in plans for p in plan.paths}
+                self.assertEqual(got, {os.path.normcase(os.path.normpath(p)) for p in want})
+
+
 class TestHookCommandQuoting(unittest.TestCase):
     def test_quote_exe(self):
         self.assertEqual(quote_exe("C:\\Python311\\Scripts\\kneepad.exe", windows=True), "C:/Python311/Scripts/kneepad.exe")

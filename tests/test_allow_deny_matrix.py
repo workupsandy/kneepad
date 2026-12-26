@@ -147,6 +147,12 @@ class TestEveryAdapterAllowAskDeny(unittest.TestCase):
             with self.subTest(adapter=a):
                 self.assertEqual(self.run_one(a, "bash", DENY_CMD)[0], "deny")
 
+    def test_wiping_home_through_a_glob_is_denied_by_every_adapter(self):
+        for a in sorted(ADAPTERS):
+            for cmd in ("rm -rf ~/*", "rm -rf $HOME/*", "mv ~/* /tmp/"):
+                with self.subTest(adapter=a, cmd=cmd):
+                    self.assertEqual(self.run_one(a, "bash", cmd)[0], "deny")
+
     def test_protected_write_is_stopped_and_plain_write_allowed(self):
         protected = os.path.join(self.e.home, ".ssh", "authorized_keys")
         plain = os.path.join(self.e.work, "src", "a.py")

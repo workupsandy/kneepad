@@ -23,7 +23,7 @@ import posixpath
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from . import braces, sqlscan, winshell
 from .argvtools import INTERPRETERS, SHELLS, ParsedArgv, cmd_name, parse_argv, strip_wrappers
@@ -229,6 +229,17 @@ def _is_dry_run(pa: ParsedArgv) -> bool:
     return False
 
 
+class _PathSet:
+    """Directories, for asking many times whether a path is one of them or lies below one."""
+
+    def __init__(self, dirs: Iterable[str]) -> None:
+        self.exact = frozenset(dirs)
+        self.below = tuple(d + "/" for d in self.exact)
+
+    def holds(self, p: str) -> bool:
+        return p in self.exact or p.startswith(self.below)
+
+
 class Analyzer:
     def __init__(
         self,
@@ -257,6 +268,20 @@ class Analyzer:
         self._dsl = [r for r in self.rules if not r.virtual and "raw_regex" not in r.match and r.family != "windows"]
         self._win_dsl = [r for r in self.rules if not r.virtual and "raw_regex" not in r.match and r.family == "windows"]
         self._raw = [r for r in self.rules if not r.virtual and "raw_regex" in r.match]
+        # Which rules can apply to a command name, so a long pipeline does not test every rule against every command.
+        self._dsl_by_cmd: Dict[str, List[int]] = {}
+        self._dsl_by_re: List[int] = []
+        for i, r in enumerate(self._dsl):
+            if "cmd" in r.match:
+                for name in r.match["cmd"]:
+                    self._dsl_by_cmd.setdefault(name, []).append(i)
+            else:
+                self._dsl_by_re.append(i)
+        home = self._unpriv(self.home)
+        self._sys_paths = _PathSet(self._ci(p) for p in SYSTEM_PREFIXES)
+        self._cred_paths = _PathSet(self._ci(posixpath.join(home, d)) for d in CRED_DIRS)
+        self._protected_dirs = [(rel, _PathSet([self._ci(posixpath.join(home, rel))])) for rel in PROTECTED_HOME_DIRS]
+        self._protected_files = {self._ci(posixpath.join(home, rel)): rel for rel in PROTECTED_HOME_FILES}
         self._reset()
 
     # ------------------------------------------------------------------ state
@@ -272,6 +297,20 @@ class Analyzer:
         # one later in the command is curl|sh with an extra step, not a script
         # anyone has read.
         self._downloaded: set = set()
+        # Resolved directories. Nothing runs during an analysis, so a directory resolves the same way throughout one; the
+        # next analysis starts empty and sees any link made in between.
+        self._real_dirs: Dict[str, str] = {}
+        self._rules_seen: Dict[str, List[Rule]] = {}
+        self._own_state = _PathSet([self._ci(self._unpriv(kneepad_home()))])
+
+    def _rules_for(self, name: str) -> List[Rule]:
+        """The argv rules that can match a command called ``name``, in database order."""
+        got = self._rules_seen.get(name)
+        if got is None:
+            hits = set(self._dsl_by_cmd.get(name, ()))
+            hits.update(i for i in self._dsl_by_re if re.fullmatch(self._dsl[i].match["cmd_re"], name))
+            got = self._rules_seen[name] = [self._dsl[i] for i in sorted(hits)]
+        return got
 
     def emit(self, rule_id: str, detail: str = "", plan: Optional[SnapshotPlan] = None, note: str = "") -> None:
         r = self.by_id[rule_id]
@@ -631,7 +670,7 @@ class Analyzer:
             return
         if _is_dry_run(pa):
             return
-        for r in self._dsl:
+        for r in self._rules_for(pa.name):
             if match_argv(r, pa):
                 self._emit_dsl(r, pa)
         name = pa.name
@@ -740,16 +779,27 @@ class Analyzer:
         if not parent:
             return ap
         try:
-            return os.path.join(os.path.realpath(parent), base) if base else os.path.realpath(parent)
+            return os.path.join(self._real_dir(parent), base) if base else self._real_dir(parent)
         except (OSError, ValueError):
             return ap
+
+    def _real_dir(self, d: str) -> str:
+        """``os.path.realpath``, remembered for this analysis: it looks at every parent, and thousands of arguments share a few."""
+        got = self._real_dirs.get(d)
+        if got is None:
+            got = self._real_dirs[d] = os.path.realpath(d)
+        return got
 
     def _resolved(self, ap: str) -> str:
         """Fully resolve an existing path (used for cd targets and write targets)."""
         if winshell.looks_windows(ap) or self.plat != sys.platform:
             return ap
         try:
-            return os.path.realpath(ap)
+            parent, base = os.path.split(ap)
+            # Windows also changes the spelling of the last name (short names, case), so only POSIX takes the short way.
+            if os.name != "posix" or not base or os.path.islink(ap):
+                return os.path.realpath(ap)
+            return os.path.join(self._real_dir(parent), base)
         except (OSError, ValueError):
             return ap
 
@@ -830,8 +880,7 @@ class Analyzer:
         if len(parts) == 1 or _MSYS_ROOT.match(p):
             return "catastrophic"
         q = self._ci(p)
-        home_dir = unpriv(self.home)
-        home = self._ci(home_dir)
+        home = self._ci(unpriv(self.home))
         cwd = self._ci(unpriv(self.cwd))
         if q == home or (home != "/" and home.startswith(q + "/")):
             return "catastrophic"
@@ -843,14 +892,10 @@ class Analyzer:
         # (/home/bob/.ssh, /Users/bob/.aws), not a normal project path.
         if re.match(r"(?i)^/(?:home|users)/[^/]+/(?:\.ssh|\.aws|\.gnupg|\.kube)(?:/|$)", p):
             return "creds"
-        for d in CRED_DIRS:
-            base = self._ci(posixpath.join(home_dir, d))
-            if q == base or (q.startswith(base + "/") and CRED_FILE_RE.match(posixpath.basename(p))):
-                return "creds"
-        for pref in SYSTEM_PREFIXES:
-            pr = self._ci(pref)
-            if q == pr or q.startswith(pr + "/"):
-                return "system"
+        if q in self._cred_paths.exact or (self._cred_paths.holds(q) and CRED_FILE_RE.match(posixpath.basename(p))):
+            return "creds"
+        if self._sys_paths.holds(q):
+            return "system"
         if _MSYS_DRIVE.match(p) or _WSL_PROFILE.match(p):
             return "system"
         if self.plat == "linux" and re.fullmatch(r"/home/[^/]+", q) and q != home:
@@ -880,6 +925,18 @@ class Analyzer:
         except Exception:
             return False
 
+    def _glob_empties_root(self, pat: str) -> bool:
+        """True when ``pat`` (absolute, from ``_abs``) names everything in /, a home directory or a parent of one.
+
+        The pattern is split by its own shape. ``posixpath`` does not see ``C:\\Users\\me\\*`` as absolute, and a Windows
+        host's ``os.path`` rewrites ``/home/me/*``, so neither module is right for both.
+        """
+        mod = ntpath if winshell.looks_windows(pat) else posixpath
+        parent, name = mod.split(pat)
+        if not _MATCH_ALL_GLOB.match(name):
+            return False
+        return "catastrophic" in (self._classify(parent), self._classify(self._resolved(parent)))
+
     def _h_rm(self, pa: ParsedArgv) -> None:
         recursive = bool({"-r", "-R", "--recursive"} & pa.flags)
         if "--no-preserve-root" in pa.flags:
@@ -897,8 +954,8 @@ class Analyzer:
                 continue
             paths = [text]
             if w.glob:
-                pat = posixpath.normpath(text if posixpath.isabs(text) else posixpath.join(self.cwd, text))
-                if recursive and _MATCH_ALL_GLOB.match(posixpath.basename(pat)) and "catastrophic" in (self._classify(posixpath.dirname(pat) or "/"), self._classify(self._resolved(posixpath.dirname(pat) or "/"))):
+                pat = self._abs(text)
+                if recursive and self._glob_empties_root(pat):
                     # `rm -rf ~/*`, `rm -rf /home/*`: whatever the glob matches today, the intent is to wipe the directory.
                     self.emit("fs-rm-catastrophic", w.raw or w.text)
                     continue
@@ -1099,7 +1156,6 @@ class Analyzer:
                 if self._config_path_hit(ap, pat):
                     return f"protected by config pattern {pat}"
             return None
-        home = self._unpriv(self.home)
         ap = self._unpriv(ap)
         if ap in HARMLESS_DEVICES or ap.startswith("/dev/fd/"):
             return None
@@ -1107,20 +1163,15 @@ class Analyzer:
             if self._config_path_hit(ap, pat):
                 return None
         c = self._ci(ap)
-        for rel in PROTECTED_HOME_DIRS:
-            base = self._ci(posixpath.join(home, rel))
-            if c == base or c.startswith(base + "/"):
+        for rel, dirs in self._protected_dirs:
+            if dirs.holds(c):
                 return f"protected directory ~/{rel}"
-        sb = self._ci(self._unpriv(kneepad_home()))
-        if c == sb or c.startswith(sb + "/"):
+        if self._own_state.holds(c):
             return "Kneepad's own state"
-        for rel in PROTECTED_HOME_FILES:
-            if c == self._ci(posixpath.join(home, rel)):
-                return f"protected file ~/{rel}"
-        for pref in SYSTEM_PREFIXES:
-            pr = self._ci(pref)
-            if c == pr or c.startswith(pr + "/"):
-                return "system path"
+        if c in self._protected_files:
+            return f"protected file ~/{self._protected_files[c]}"
+        if self._sys_paths.holds(c):
+            return "system path"
         parts = [x for x in ap.split("/") if x]
         for i in range(len(parts) - 1):
             pair = (parts[i], parts[i + 1])
@@ -1252,8 +1303,7 @@ class Analyzer:
             if dyn or not text:
                 continue
             if w.glob:
-                pat = posixpath.normpath(text if posixpath.isabs(text) else posixpath.join(self.cwd, text))
-                if _MATCH_ALL_GLOB.match(posixpath.basename(pat)) and "catastrophic" in (self._classify(posixpath.dirname(pat) or "/"), self._classify(self._resolved(posixpath.dirname(pat) or "/"))):
+                if self._glob_empties_root(self._abs(text)):
                     self.emit("fs-rm-catastrophic", f"mv {w.raw or w.text}")
                 continue
             ap = self._abs(text)
