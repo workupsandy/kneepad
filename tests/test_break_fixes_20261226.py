@@ -165,3 +165,7 @@ class CiPlatformRegressions(unittest.TestCase):
                       env={}, platform="darwin")
         self.assertIsNotNone(az._protected_reason_lexical(
             "/private/var/folders/x/home/.ssh/authorized_keys"))
+        # End to end too, on any host: a Windows CI host must not rewrite
+        # the POSIX path with ntpath separators before the comparison.
+        self.assertEqual(az.analyze_write_path(
+            "/private/var/folders/x/home/.ssh/authorized_keys").action, "ask")
