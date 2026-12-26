@@ -331,11 +331,28 @@ class Analyzer:
         if reason:
             self.emit("fs-protected-path-write", f"{abs_path} ({reason})")
             return
-        kind = self._classify(abs_path)
-        if kind == "normal":
-            kind = self._classify(self._resolved(abs_path))
-        if kind in ("catastrophic", "ancestor", "dotgit", "creds", "system"):
-            self.emit("fs-protected-path-write", f"{abs_path} ({kind} path)")
+        # "system" classification also covers deep paths under another
+        # account's profile (/Users/runner/work/a.txt, a Windows Temp file
+        # under a profile that is not HOME). Those are ordinary writes;
+        # protected_reason above already stops true system locations.
+        # Only a whole system directory or a whole other home counts here.
+        for cand in (abs_path, self._resolved(abs_path)):
+            kind = self._classify(cand)
+            if kind in ("catastrophic", "ancestor", "dotgit", "creds"):
+                self.emit("fs-protected-path-write", f"{abs_path} ({kind} path)")
+                return
+            if kind == "system" and self._is_whole_system_target(cand):
+                self.emit("fs-protected-path-write", f"{abs_path} (system path)")
+                return
+
+    def _is_whole_system_target(self, ap: str) -> bool:
+        if winshell.looks_windows(ap):
+            parts = [x for x in ntpath.splitdrive(ap)[1].split("\\") if x]
+            return len(parts) <= 2  # C:\\Windows, C:\\Users\\bob, not a file deep under a profile
+        q = self._ci(self._unpriv(ap))
+        if q in {self._ci(x) for x in SYSTEM_PREFIXES}:
+            return True
+        return bool(re.fullmatch(r"/(?:users|home)/[^/]+", q))
 
     def analyze_mcp(self, tool_name: str, tool_input: object) -> Decision:
         self._reset()
@@ -670,6 +687,13 @@ class Analyzer:
             p = "/" + p.lstrip("/")
         return p
 
+    @staticmethod
+    def _unpriv(x: str) -> str:
+        """macOS spells /etc, /var and /tmp under /private once resolved."""
+        if x == "/private" or x.startswith("/private/"):
+            return x[len("/private"):] or "/"
+        return x
+
     def _resolve_parent(self, ap: str) -> str:
         """Resolve symlinks in the parent chain of ``ap``, keeping the final name.
 
@@ -678,8 +702,8 @@ class Analyzer:
         lexical so removing a symlink itself is not confused with removing
         its target.
         """
-        if winshell.looks_windows(ap):
-            return ap
+        if winshell.looks_windows(ap) or self.plat != sys.platform:
+            return ap  # a simulated platform must not leak the host filesystem
         parent, base = os.path.split(ap)
         if not parent:
             return ap
@@ -690,7 +714,7 @@ class Analyzer:
 
     def _resolved(self, ap: str) -> str:
         """Fully resolve an existing path (used for cd targets and write targets)."""
-        if winshell.looks_windows(ap):
+        if winshell.looks_windows(ap) or self.plat != sys.platform:
             return ap
         try:
             return os.path.realpath(ap)
@@ -766,11 +790,7 @@ class Analyzer:
 
         # macOS keeps /etc, /var and /tmp under /private, and temp dirs, project dirs and sometimes homes
         # resolve there. Strip the prefix from the target, the home and the cwd alike, or they never compare equal.
-        def unpriv(x: str) -> str:
-            if x == "/private" or x.startswith("/private/"):
-                return x[len("/private"):] or "/"
-            return x
-
+        unpriv = self._unpriv
         p = unpriv(p)
         if p == "/":
             return "catastrophic"
@@ -799,7 +819,8 @@ class Analyzer:
             return "system"
         if self.plat == "linux" and re.fullmatch(r"/home/[^/]+", q) and q != home:
             return "system"  # another account's whole home directory (the project's own ancestors were caught above)
-        if self.plat == "darwin" and q.startswith("/users/") and not (q == home or q.startswith(home + "/")):
+        if self.plat == "darwin" and q.startswith("/users/") and not (
+                q == home or q.startswith(home + "/") or q == cwd or q.startswith(cwd + "/")):
             return "system"
         return "normal"
 
@@ -841,7 +862,7 @@ class Analyzer:
             paths = [text]
             if w.glob:
                 pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if recursive and _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(self._resolved(os.path.dirname(pat) or "/")) == "catastrophic":
+                if recursive and _MATCH_ALL_GLOB.match(os.path.basename(pat)) and "catastrophic" in (self._classify(os.path.dirname(pat) or "/"), self._classify(self._resolved(os.path.dirname(pat) or "/"))):
                     # `rm -rf ~/*`, `rm -rf /home/*`: whatever the glob matches today, the intent is to wipe the directory.
                     self.emit("fs-rm-catastrophic", w.raw or w.text)
                     continue
@@ -1042,7 +1063,8 @@ class Analyzer:
                 if self._config_path_hit(ap, pat):
                     return f"protected by config pattern {pat}"
             return None
-        home = self.home
+        home = self._unpriv(self.home)
+        ap = self._unpriv(ap)
         if ap in HARMLESS_DEVICES or ap.startswith("/dev/fd/"):
             return None
         for pat in self.cfg.allow_write_paths:
@@ -1053,7 +1075,7 @@ class Analyzer:
             base = self._ci(os.path.join(home, rel))
             if c == base or c.startswith(base + "/"):
                 return f"protected directory ~/{rel}"
-        sb = self._ci(kneepad_home())
+        sb = self._ci(self._unpriv(kneepad_home()))
         if c == sb or c.startswith(sb + "/"):
             return "Kneepad's own state"
         for rel in PROTECTED_HOME_FILES:
@@ -1186,7 +1208,7 @@ class Analyzer:
                 continue
             if w.glob:
                 pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and self._classify(self._resolved(os.path.dirname(pat) or "/")) == "catastrophic":
+                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and "catastrophic" in (self._classify(os.path.dirname(pat) or "/"), self._classify(self._resolved(os.path.dirname(pat) or "/"))):
                     self.emit("fs-rm-catastrophic", f"mv {w.raw or w.text}")
                 continue
             ap = self._abs(text)
