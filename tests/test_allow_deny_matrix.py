@@ -209,10 +209,11 @@ class TestEveryAdapterAllowAskDeny(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertIn(decision("claude", code, out), ("ask", "deny"))
 
-    def test_write_with_no_path_is_allowed_not_crash(self):
+    def test_write_with_no_path_asks_not_crash(self):
+        # Fail closed: a write whose path cannot be read cannot be checked.
         p = {"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"content": "x"}, "cwd": self.e.work}
         code, out = handle(json.dumps(p), home=self.e.state, integration="claude")
-        self.assertEqual(decision("claude", code, out), "allow")
+        self.assertEqual(decision("claude", code, out), "ask")
 
     def test_cursor_workspace_roots_and_conversation_id(self):
         p = {"hook_event_name": "beforeShellExecution", "command": DENY_CMD, "workspace_roots": [self.e.work], "conversation_id": "c1"}
