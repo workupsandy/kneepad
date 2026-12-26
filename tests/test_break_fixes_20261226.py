@@ -169,3 +169,9 @@ class CiPlatformRegressions(unittest.TestCase):
         # the POSIX path with ntpath separators before the comparison.
         self.assertEqual(az.analyze_write_path(
             "/private/var/folders/x/home/.ssh/authorized_keys").action, "ask")
+        # The analyser must keep POSIX cwd/home verbatim on a Windows host
+        # (os.path.abspath would turn them into D:\\var\\... there).
+        self.assertEqual((az.cwd, az.home), ("/var/folders/x/proj", "/var/folders/x/home"))
+        lz = Analyzer(cwd="/home/me/p", home="/home/me", env={}, platform="linux")
+        self.assertEqual((lz.cwd, lz.home), ("/home/me/p", "/home/me"))
+        self.assertEqual(lz.analyze_shell("rm -rf ~bob/.ssh").action, "ask")
