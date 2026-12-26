@@ -127,3 +127,41 @@ class BreakFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CiPlatformRegressions(unittest.TestCase):
+    """macOS/Windows CI failures from the 0.3.11 push (26 Dec 2026)."""
+
+    def test_plain_write_under_other_profile_allowed_whole_home_asked(self):
+        # Coverage on macOS: a.txt in a checkout under /Users/runner while
+        # HOME is a temp dir elsewhere. Deep profile paths are plain writes.
+        az = Analyzer(cwd="/Users/runner/work/kneepad", home="/var/folders/x/home",
+                      env={}, platform="darwin")
+        self.assertEqual(az.analyze_write_path("/Users/runner/work/kneepad/a.txt").action, "allow")
+        self.assertEqual(az.analyze_write_path("/Users/bob").action, "ask")
+        self.assertEqual(az.analyze_write_path("/etc").action, "ask")
+        # Windows generic adapter: plain write in Temp under a profile that
+        # is not HOME, cwd in the checkout on another drive.
+        wz = Analyzer(cwd="D:\\a\\kneepad", home="C:\\Users\\runneradmin\\AppData\\Local\\Temp\\state",
+                      env={}, platform="win32")
+        self.assertEqual(wz.analyze_write_path(
+            "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\work\\src\\a.py").action, "allow")
+        self.assertEqual(wz.analyze_write_path("C:\\Users\\bob").action, "ask")
+
+    def test_simulated_platform_does_not_leak_host_filesystem(self):
+        # On a macOS host /ETC resolves to /private/etc and /home to a
+        # firmlink; a linux-simulated analyser must classify lexically.
+        az = Analyzer(cwd="/home/me/p", home="/home/me", env={}, platform="linux")
+        self.assertEqual(az._classify("/ETC/x"), "normal")
+        az2 = Analyzer(cwd="/home/dev/proj", home="/root", env={}, platform="linux")
+        self.assertEqual(az2.analyze_shell("rm -rf /home/dev/proj/build").action, "allow")
+        dz = Analyzer(cwd="/Users/me/p", home="/Users/me", env={}, platform="darwin")
+        self.assertEqual(dz._classify("/ETC/x"), "system")
+
+    def test_private_prefix_spelling_matches_home(self):
+        # Resolved macOS temp paths spell /private/var/... while home is
+        # /var/...; a write through a symlinked parent must still hit.
+        az = Analyzer(cwd="/var/folders/x/proj", home="/var/folders/x/home",
+                      env={}, platform="darwin")
+        self.assertIsNotNone(az._protected_reason_lexical(
+            "/private/var/folders/x/home/.ssh/authorized_keys"))
