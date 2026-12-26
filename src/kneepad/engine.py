@@ -246,8 +246,13 @@ class Analyzer:
         c0 = cwd or os.getcwd()
         h0 = home or user_home()
         # Windows-shaped paths are normalised with ntpath even when we run elsewhere (tests, WSL, Git Bash).
-        self.cwd = ntpath.normpath(c0) if winshell.looks_windows(c0) else os.path.abspath(c0)
-        self.home = ntpath.normpath(h0) if winshell.looks_windows(h0) else os.path.normpath(h0)
+        # Lexical by path shape, never host os.path: on a Windows host
+        # os.path.abspath('/var/x') becomes 'D:\\var\\x' and normpath
+        # rewrites separators, so a darwin/linux-simulated analyser (CI)
+        # could never match its own home/cwd against POSIX targets.
+        self.cwd = ntpath.normpath(c0) if winshell.looks_windows(c0) else posixpath.normpath(
+            c0 if posixpath.isabs(c0) else posixpath.join(os.getcwd().replace("\\", "/"), c0))
+        self.home = ntpath.normpath(h0) if winshell.looks_windows(h0) else posixpath.normpath(h0)
         self.env = dict(env) if env is not None else dict(os.environ)
         self._dsl = [r for r in self.rules if not r.virtual and "raw_regex" not in r.match and r.family != "windows"]
         self._win_dsl = [r for r in self.rules if not r.virtual and "raw_regex" not in r.match and r.family == "windows"]
@@ -313,7 +318,30 @@ class Analyzer:
         """Expand a leading ~ with this analyser's own home (os.path.expanduser reads the process environment instead)."""
         if path == "~" or path.startswith(("~/", "~\\")):
             return self.home + path[1:]
-        return os.path.expanduser(path) if path.startswith("~") else path
+        if path.startswith("~"):
+            return self._expand_tilde_user(path)
+        return path
+
+    def _expand_tilde_user(self, text: str) -> str:
+        """~bob expansion without host leak: only the host analyser may ask
+        the host passwd database; simulated platforms use their layout."""
+        if self.plat == sys.platform:
+            expanded = os.path.expanduser(text)
+            if expanded != text:
+                return expanded
+            # Unknown account: expanduser leaves ~bob untouched, but bash
+            # on the target machine would expand it; use the layout below.
+        m = re.match(r"~([A-Za-z_][\w.-]*)(/.*)?$", text)
+        if not m:
+            return text
+        user, rest = m.group(1), m.group(2) or ""
+        if not rest and self.plat == sys.platform:
+            return text  # ~nosuchuser alone: bash leaves it literal, rm finds nothing
+        if user == "root":
+            base = "/var/root" if self.plat == "darwin" else "/root"
+        else:
+            base = ("/Users/" if self.plat == "darwin" else "/home/") + user
+        return base + rest
 
     def analyze_write_path(self, path: str) -> Decision:
         self._reset()
@@ -765,7 +793,7 @@ class Analyzer:
         if w.raw.startswith("~") and (text == "~" or text.startswith("~/")):
             text = self.home + text[1:]
         elif w.raw.startswith("~") and text.startswith("~") and re.match(r"~[A-Za-z_][\w.-]*(?:/|$)", text):
-            text = os.path.expanduser(text)  # ~root, ~bob: another account's home, which bash expands too
+            text = self._expand_tilde_user(text)  # ~root, ~bob: another account's home, which bash expands too
         if not w.has_var:
             return text, False
         return self._expand_text(text)
@@ -811,6 +839,10 @@ class Analyzer:
             return "ancestor"
         if posixpath.basename(p) == ".git":
             return "dotgit"
+        # Another account's credential dir is still credentials
+        # (/home/bob/.ssh, /Users/bob/.aws), not a normal project path.
+        if re.match(r"(?i)^/(?:home|users)/[^/]+/(?:\.ssh|\.aws|\.gnupg|\.kube)(?:/|$)", p):
+            return "creds"
         for d in CRED_DIRS:
             base = self._ci(posixpath.join(home_dir, d))
             if q == base or (q.startswith(base + "/") and CRED_FILE_RE.match(posixpath.basename(p))):
@@ -830,7 +862,7 @@ class Analyzer:
 
     def _ignorable(self, p: str) -> bool:
         parts = set(re.split(r"[\\/]", p)) if winshell.looks_windows(p) else set(p.split("/"))
-        base = os.path.basename(p)
+        base = p.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         return bool(parts & self.cfg.ignore_dirs) or base == ".DS_Store" or base.endswith(".pyc")
 
     def _git_recoverable(self, p: str) -> bool:
@@ -865,8 +897,8 @@ class Analyzer:
                 continue
             paths = [text]
             if w.glob:
-                pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if recursive and _MATCH_ALL_GLOB.match(os.path.basename(pat)) and "catastrophic" in (self._classify(os.path.dirname(pat) or "/"), self._classify(self._resolved(os.path.dirname(pat) or "/"))):
+                pat = posixpath.normpath(text if posixpath.isabs(text) else posixpath.join(self.cwd, text))
+                if recursive and _MATCH_ALL_GLOB.match(posixpath.basename(pat)) and "catastrophic" in (self._classify(posixpath.dirname(pat) or "/"), self._classify(self._resolved(posixpath.dirname(pat) or "/"))):
                     # `rm -rf ~/*`, `rm -rf /home/*`: whatever the glob matches today, the intent is to wipe the directory.
                     self.emit("fs-rm-catastrophic", w.raw or w.text)
                     continue
@@ -1220,8 +1252,8 @@ class Analyzer:
             if dyn or not text:
                 continue
             if w.glob:
-                pat = os.path.normpath(text if os.path.isabs(text) else os.path.join(self.cwd, text))
-                if _MATCH_ALL_GLOB.match(os.path.basename(pat)) and "catastrophic" in (self._classify(os.path.dirname(pat) or "/"), self._classify(self._resolved(os.path.dirname(pat) or "/"))):
+                pat = posixpath.normpath(text if posixpath.isabs(text) else posixpath.join(self.cwd, text))
+                if _MATCH_ALL_GLOB.match(posixpath.basename(pat)) and "catastrophic" in (self._classify(posixpath.dirname(pat) or "/"), self._classify(self._resolved(posixpath.dirname(pat) or "/"))):
                     self.emit("fs-rm-catastrophic", f"mv {w.raw or w.text}")
                 continue
             ap = self._abs(text)
