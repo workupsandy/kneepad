@@ -1,0 +1,48 @@
+name: Bypass or false alarm
+description: A dangerous action Kneepad let through, or an everyday one it stopped
+labels: ["bypass"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not run a destructive command to test this. `kneepad check '<command>'` only analyses.
+        If a repository, file or tool result can run code, forge an approval or policy, or edit the audit log unnoticed, report it privately instead (Security tab).
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What happened
+      options:
+        - A dangerous action was allowed
+        - An everyday action was stopped
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: The command, or the MCP tool and its arguments
+      description: Replace any real secret, host or account name.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: effect
+    attributes:
+      label: What it does
+      description: What would be lost, or why this is routine. Files or variables it depends on.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Output of `kneepad --version`
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Agent and operating system
+      placeholder: Claude Code on macOS 26
+  - type: input
+    id: credit
+    attributes:
+      label: Name to credit in the benchmark (optional)

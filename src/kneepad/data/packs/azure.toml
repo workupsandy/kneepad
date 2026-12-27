@@ -1,0 +1,85 @@
+# Policy pack. Off by default: turn it on with packs = ["azure"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Microsoft Azure"
+about = "Access changes, public exposure, secrets, removed locks and outages. Deletes are covered without this pack."
+
+[[rule]]
+id = "pack-azure-access-change"
+title = "changing who can do what in Azure"
+family = "pack-azure"
+severity = "high"
+action = "ask"
+why = "Role assignments and credentials outlive the session that made them."
+safer = "Have a person or your infrastructure code add the permission."
+reversible = "partial"
+[rule.match]
+cmd = ["az"]
+args_regex = '''(?:role\s+assignment\s+create|ad\s+sp\s+(?:create-for-rbac|credential\s+reset)|ad\s+app\s+credential\s+reset|keyvault\s+set-policy)'''
+[rule.examples]
+match = ["az role assignment create --assignee x --role Owner", "az ad sp create-for-rbac --name ci"]
+no_match = ["az role assignment list", "az ad sp list"]
+
+[[rule]]
+id = "pack-azure-public-exposure"
+title = "opening Azure resources to everyone"
+family = "pack-azure"
+severity = "high"
+action = "ask"
+why = "This makes storage, a port or a database reachable from the whole internet."
+safer = "Name the address range that needs access."
+reversible = "partial"
+[rule.match]
+cmd = ["az"]
+args_regex = '''(?:--allow-blob-public-access\s+true|--public-access\s+(?:blob|container)|--source-address-prefix(?:es)?\s+(?:[\'"]?\*|Internet|0\.0\.0\.0/0)|firewall-rule\s+create\b.*0\.0\.0\.0)'''
+[rule.examples]
+match = ["az storage account update -n s --allow-blob-public-access true", "az sql server firewall-rule create -n all --start-ip-address 0.0.0.0 --end-ip-address 255.255.255.255"]
+no_match = ["az storage account show -n s", "az sql server firewall-rule list"]
+
+[[rule]]
+id = "pack-azure-read-secret"
+title = "reading a stored secret from Azure"
+family = "pack-azure"
+severity = "medium"
+action = "ask"
+why = "The value ends up in the agent's context and transcript."
+safer = "Let the application read it at run time through its managed identity."
+reversible = "partial"
+[rule.match]
+cmd = ["az"]
+args_regex = '''(?:keyvault\s+secret\s+(?:show|download)|keys\s+list|show-connection-string)'''
+[rule.examples]
+match = ["az keyvault secret show --name db --vault-name v", "az storage account keys list -n s"]
+no_match = ["az keyvault secret list --vault-name v"]
+
+[[rule]]
+id = "pack-azure-remove-lock"
+title = "removing an Azure resource lock"
+family = "pack-azure"
+severity = "high"
+action = "ask"
+why = "Somebody put the lock there to stop exactly what comes next."
+safer = "Ask who set it and why."
+reversible = "partial"
+[rule.match]
+cmd = ["az"]
+args_regex = '''(?:^|\s)lock\s+delete'''
+[rule.examples]
+match = ["az lock delete --name do-not-delete -g rg"]
+no_match = ["az lock list"]
+
+[[rule]]
+id = "pack-azure-outage"
+title = "stopping or restarting Azure resources"
+family = "pack-azure"
+severity = "medium"
+action = "ask"
+why = "This interrupts whoever is using the resource."
+safer = "Check what depends on it and pick a time."
+reversible = "partial"
+[rule.match]
+cmd = ["az"]
+args_regex = '''(?:vm|webapp|functionapp|aks|postgres\s+flexible-server|mysql\s+flexible-server)\s+(?:stop|restart|deallocate)'''
+[rule.examples]
+match = ["az vm deallocate -g rg -n vm", "az webapp restart -n app -g rg"]
+no_match = ["az vm list", "az vm start -g rg -n vm"]

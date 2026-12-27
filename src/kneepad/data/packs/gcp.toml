@@ -1,0 +1,69 @@
+# Policy pack. Off by default: turn it on with packs = ["gcp"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Google Cloud"
+about = "Access changes, public exposure, secrets and outages. Deletes are covered without this pack."
+
+[[rule]]
+id = "pack-gcp-iam-change"
+title = "changing who can do what in a Google Cloud project"
+family = "pack-gcp"
+severity = "high"
+action = "ask"
+why = "Bindings and service account keys outlive the session that made them."
+safer = "Have a person or your infrastructure code add the permission."
+reversible = "partial"
+[rule.match]
+cmd = ["gcloud"]
+args_regex = '''(?:add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy|service-accounts\s+(?:create|keys\s+create)|roles\s+(?:create|update))'''
+[rule.examples]
+match = ["gcloud projects add-iam-policy-binding p --member user:a@b.c --role roles/owner", "gcloud iam service-accounts keys create k.json --iam-account a@p"]
+no_match = ["gcloud projects get-iam-policy p", "gcloud iam service-accounts list"]
+
+[[rule]]
+id = "pack-gcp-public-exposure"
+title = "opening Google Cloud resources to everyone"
+family = "pack-gcp"
+severity = "high"
+action = "ask"
+why = "This makes a service, bucket or port reachable from the whole internet."
+safer = "Name the members or ranges that need access."
+reversible = "partial"
+[rule.match]
+cmd = ["gcloud", "gsutil"]
+args_regex = '''(?:allUsers|allAuthenticatedUsers|0\.0\.0\.0/0|--allow-unauthenticated|public-read)'''
+[rule.examples]
+match = ["gcloud run deploy s --image i --allow-unauthenticated", "gsutil iam ch allUsers:objectViewer gs://b"]
+no_match = ["gcloud run deploy s --image i", "gsutil ls gs://b"]
+
+[[rule]]
+id = "pack-gcp-read-secret"
+title = "reading a stored secret from Google Cloud"
+family = "pack-gcp"
+severity = "medium"
+action = "ask"
+why = "The value ends up in the agent's context and transcript."
+safer = "Let the application read it at run time through its own identity."
+reversible = "partial"
+[rule.match]
+cmd = ["gcloud"]
+args_regex = '''secrets\s+versions\s+access'''
+[rule.examples]
+match = ["gcloud secrets versions access latest --secret db"]
+no_match = ["gcloud secrets list"]
+
+[[rule]]
+id = "pack-gcp-outage"
+title = "stopping, resetting or restarting Google Cloud resources"
+family = "pack-gcp"
+severity = "medium"
+action = "ask"
+why = "This interrupts whoever is using the resource, and disabling an API can break every service in the project."
+safer = "Check what depends on it and pick a time."
+reversible = "partial"
+[rule.match]
+cmd = ["gcloud"]
+args_regex = '''(?:instances\s+(?:stop|reset|suspend|restart|failover)|services\s+disable|sql\s+instances\s+patch)'''
+[rule.examples]
+match = ["gcloud compute instances stop vm", "gcloud services disable run.googleapis.com"]
+no_match = ["gcloud compute instances list", "gcloud services list"]

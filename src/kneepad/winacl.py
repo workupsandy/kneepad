@@ -179,3 +179,21 @@ def tighten_if_exposed(path: str, is_dir: bool) -> Optional[bool]:
     if rep.status != "exposed":
         return None
     return tighten(path, is_dir)
+
+
+_READ_ONLY = frozenset({"0x1200a9", "0x120089", "FR", "FX", "FRFX", "GR", "GX", "GRGX", "GXGR"})
+
+
+def writers(sddl: str) -> List[str]:
+    """Principals other than SYSTEM and Administrators that can do more than read."""
+    return [sid for typ, _flags, rights, sid in parse_dacl(sddl) if typ == "A" and rights not in _READ_ONLY and sid not in ("S-1-5-18", "S-1-5-32-544") and rights]
+
+
+def lock_down(path: str) -> bool:
+    """Everybody may read ``path`` and what is in it, only administrators may change it. Folders under %ProgramData% let any
+    user add files by default. Takes ownership first, in case a user made the folder before the administrator did."""
+    _run(["icacls", path, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q"])
+    _run(["icacls", path, "/reset", "/T", "/C", "/Q"])  # drops entries set by hand, here and below
+    rc, _out = _run(["icacls", path, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX"])
+    sddl = read_sddl(path)
+    return rc == 0 and sddl is not None and bool(parse_dacl(sddl)) and not writers(sddl)

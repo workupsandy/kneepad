@@ -31,6 +31,12 @@ Match keys: `cmd`, `cmd_re`, `sub`, `pos_any`, `flags_any`, `flags_all`, `flags_
 
 Every rule needs at least one `match` and one `no_match` example. The suite runs them inside a real git repo.
 
+A rule that many people would find too strict belongs in a policy pack: `src/kneepad/data/packs/NAME.toml`, same format, ids starting with `pack-`.
+
+## Add a benchmark case
+
+`src/kneepad/data/bench/cases.toml` holds public incidents, bypasses and everyday commands. An incident needs a public source. A bypass Kneepad does not stop yet is welcome with `known_miss = "why"`. Run `python3 tools/gen_bench.py` afterwards; CI checks that `docs/BENCHMARK.md` is current.
+
 ## Check your work
 
 ```

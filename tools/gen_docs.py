@@ -5,7 +5,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from kneepad.rules import load_default_rules  # noqa: E402
+from kneepad.rules import available_packs, load_default_rules, read_pack  # noqa: E402
 
 rules = load_default_rules()
 fams = {}
@@ -41,6 +41,12 @@ for fam in sorted(fams):
     out += [f"## {fam}", "", "| id | severity | action | what it stops |", "|---|---|---|---|"]
     for r in sorted(fams[fam], key=lambda x: x.id):
         out.append(f"| `{r.id}` | {r.severity} | {r.action} | {r.title.replace('|', '/')} |")
+    out.append("")
+out += ["## Policy packs", "", 'Off until you turn them on, for example with `packs = ["aws"]`. See [CONTROL_PLANE.md](CONTROL_PLANE.md#policy-packs). Not included in the counts above.', ""]
+for name in available_packs():
+    p = read_pack(name)
+    out += [f"### {name}", "", p["pack"]["about"], "", "| id | severity | action | what it stops |", "|---|---|---|---|"]
+    out += [f"| `{r['id']}` | {r['severity']} | {r['action']} | {r['title'].replace('|', '/')} |" for r in p["rule"]]
     out.append("")
 path = os.path.join(ROOT, "docs", "FOOTGUNS.md")
 open(path, "w", encoding="utf-8").write("\n".join(out))

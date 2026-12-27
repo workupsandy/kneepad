@@ -1,0 +1,53 @@
+# Policy pack. Off by default: turn it on with packs = ["postgres"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "PostgreSQL"
+about = "Schema changes, privileges, server settings and long locks. Dropped tables and unfiltered deletes are covered without this pack."
+
+[[rule]]
+id = "pack-pg-schema-change"
+title = "changing a PostgreSQL schema by hand"
+family = "pack-postgres"
+severity = "medium"
+action = "ask"
+why = "Many schema changes lock the table for reads and writes, and a change made by hand is missing from your migrations."
+safer = "Put it in a migration, and create indexes with CONCURRENTLY."
+reversible = "partial"
+[rule.match]
+cmd = ["psql", "pgcli"]
+args_regex = '''(?i)\b(?:alter\s+table|drop\s+(?:index|view|function|trigger|constraint|type|sequence|policy)|create\s+(?:unique\s+)?index\s+(?!concurrently))'''
+[rule.examples]
+match = ["psql -c 'ALTER TABLE users ADD COLUMN x int NOT NULL'", "psql -c 'DROP INDEX i'"]
+no_match = ["psql -c 'SELECT 1'", "psql -c 'CREATE INDEX CONCURRENTLY i ON t (a)'"]
+
+[[rule]]
+id = "pack-pg-privileges"
+title = "changing PostgreSQL roles or privileges"
+family = "pack-postgres"
+severity = "high"
+action = "ask"
+why = "Privileges outlive the session, and turning off row level security exposes every tenant's rows."
+safer = "Add the grant to a migration that a person reviews."
+reversible = "partial"
+[rule.match]
+cmd = ["psql", "pgcli"]
+args_regex = '''(?i)\b(?:grant\s+|revoke\s+|alter\s+(?:role|user|default\s+privileges)|create\s+(?:role|user)|disable\s+row\s+level\s+security)'''
+[rule.examples]
+match = ["psql -c 'GRANT ALL ON ALL TABLES IN SCHEMA public TO app'", "psql -c 'ALTER TABLE t DISABLE ROW LEVEL SECURITY'"]
+no_match = ["psql -c '\\\\du'", "psql -c 'SELECT * FROM grants_log'"]
+
+[[rule]]
+id = "pack-pg-server-change"
+title = "changing server settings or killing sessions"
+family = "pack-postgres"
+severity = "high"
+action = "ask"
+why = "These block or disconnect everybody else on the server."
+safer = "Pick a quiet time and check pg_stat_activity first."
+reversible = "partial"
+[rule.match]
+cmd = ["psql", "pgcli"]
+args_regex = '''(?i)\b(?:alter\s+system|pg_terminate_backend|pg_cancel_backend|vacuum\s+full|reindex\s+(?:database|system|table)|cluster\s+\w+)'''
+[rule.examples]
+match = ["psql -c 'ALTER SYSTEM SET fsync = off'", "psql -c 'SELECT pg_terminate_backend(12)'"]
+no_match = ["psql -c 'VACUUM ANALYZE t'", "psql -c 'SHOW fsync'"]

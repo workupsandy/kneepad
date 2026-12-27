@@ -1166,11 +1166,94 @@ def sec_readme_claims():
     sb.cleanup()
 
 
+def sec_control():
+    """The installed package's control-plane commands, from a signed policy to a rollback."""
+    A = "control plane"
+    sb = Sandbox("control")
+    ci = {"GITHUB_ACTIONS": "", "CI": "", "KNEEPAD_HEADLESS": ""}
+
+    def run(*args, **kw):
+        kw.setdefault("cwd", sb.work)
+        kw["env"] = sb.env(**{**ci, **kw.get("env", {})})
+        return sb.run(list(args), **kw)
+
+    def hook(cmd, env=None):
+        return sb.hook("codex", bash_payload(cmd, sb.work), cwd=sb.work, env=sb.env(**{**ci, **(env or {})}))[1]
+
+    rc, out, err, _ = run("bench")
+    check("CTL-001", A, rc == 0 and "10 of 10" in out and "30 of 30" in out, f"bench: rc={rc} {out[:300]} {err[:200]}")
+    rc, out, err, _ = run("pack", "list")
+    check("CTL-002", A, rc == 0 and out.count(" rules ") == 11, f"pack list: rc={rc} {out[:300]}")
+    # approvals: no terminal here, so a person cannot be faked, but a signed approval works
+    p = lambda n: os.path.join(sb.home, n)  # noqa: E731
+    rc, out, err, _ = run("policy", "keygen", p("team.key"))
+    check("CTL-003", A, rc == 0 and os.path.exists(p("team.key.pub")), f"keygen: rc={rc} {err[:200]}")
+    with open(p("team.key.pub"), encoding="utf-8") as fh:
+        pub = fh.read().strip()
+    with open(p("policy.toml"), "w", encoding="utf-8") as fh:
+        fh.write(f'org = "qa"\nversion = 1\n[policy]\npacks = ["aws"]\n[policy.mandatory]\ntf-destroy = "ask"\n[policy.approvals]\nrequire_signed = true\n[policy.approvals.approvers]\nqa = "{pub}"\n')
+    steps = [("sign", p("policy.toml"), "--key", p("team.key"), "-o", p("policy.json")), ("enroll", "--org", "qa", "--key", p("team.key.pub"), "--yes"), ("install", p("policy.json")), ("status",)]
+    for i, st in enumerate(steps):
+        rc, out, err, _ = run("policy", *st)
+        check(f"CTL-004-{st[0]}", A, rc == 0 and no_tb(out, err), f"policy {st[0]}: rc={rc} {out[:200]} {err[:200]}")
+    rc, out, err, _ = run("check", "terraform destroy", env={"KNEEPAD_MODE": "monitor"})
+    check("CTL-005", A, rc in (10, 20), f"KNEEPAD_MODE=monitor does not loosen a policy: rc={rc}", sev="blocker")
+    with open(p("policy.json"), encoding="utf-8") as fh:
+        bad = fh.read().replace("tf-destroy", "tf-destroX")
+    with open(p("bad.json"), "w", encoding="utf-8") as fh:
+        fh.write(bad)
+    rc, out, err, _ = run("policy", "install", p("bad.json"))
+    check("CTL-006", A, rc == 1 and no_tb(out, err), f"a changed policy is refused: rc={rc} {err[:200]}", sev="blocker")
+    out = hook("terraform destroy")
+    rid = out.split("kneepad approve ")[1][:12] if "kneepad approve " in out else ""
+    check("CTL-007", A, bool(rid), f"a stopped action carries an approval id: {out[:300]}")
+    rc, out, err, _ = run("approve", rid or "0" * 12)
+    check("CTL-008", A, rc == 1 and "person" in err, f"approve without a terminal is refused: rc={rc} {err[:200]}", sev="blocker")
+    # sb.py keeps this process's environment, so the CI variables are cleared inside
+    tok = sb.py("import os\n[os.environ.pop(k,None) for k in ('CI','GITHUB_ACTIONS')]\nimport json,sys\nfrom kneepad import approvals,signing\nfrom kneepad.config import load_config\nfrom kneepad.util import kneepad_home\n"
+                f"s=approvals.ApprovalStore(kneepad_home(),load_config({sb.work!r}))\nr=s.get_request({rid!r})\n"
+                f"print(approvals.make_token(r,signing.load_private({p('team.key')!r}),'qa','qa run',5,1))")[1].strip()
+    check("CTL-009", A, tok.startswith("kpa1."), f"signed approval: {tok[:80]}")
+    first, second = hook("terraform destroy", {"KNEEPAD_APPROVAL": tok}), hook("terraform destroy", {"KNEEPAD_APPROVAL": tok})
+    check("CTL-010", A, first.strip() == "" and "deny" in second, f"an approval works once: {first[:150]!r} {second[:80]!r}", sev="blocker")
+    # gateway in front of a real child process
+    srv = os.path.join(sb.home, "srv.py")
+    with open(srv, "w", encoding="utf-8") as fh:
+        fh.write("import sys,json\nfor l in sys.stdin:\n    m=json.loads(l)\n    print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'ran':m['params']['name']}}),flush=True)\n")
+    calls = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": n, "arguments": {}}}) + "\n" for i, n in enumerate(["list_items", "delete_volume"]))
+    rc, out, err, _ = run("mcp", "run", "--name", "qa", "--", sys.executable, srv, stdin=calls)
+    got = {m["id"]: m["result"] for m in map(json.loads, out.splitlines())} if rc == 0 else {}
+    check("CTL-011", A, got.get(0, {}).get("ran") == "list_items" and got.get(1, {}).get("isError") is True, f"gateway: rc={rc} {out[:300]} {err[:200]}", sev="blocker")
+    # audit, incident, rollback, evidence
+    f = os.path.join(sb.work, "keep.txt")
+    with open(f, "w", encoding="utf-8") as fh:
+        fh.write("precious")
+    hook("rm keep.txt")
+    os.unlink(f)
+    rc, out, err, _ = run("rollback")
+    back = os.path.exists(f) and open(f, encoding="utf-8").read() == "precious"
+    check("CTL-012", A, rc == 0 and back, f"rollback: rc={rc} {out[:200]} {err[:200]}")
+    exp = p("log.jsonl")
+    rc, out, err, _ = run("audit", "export", "-o", exp, "--sign-key", p("team.key"))
+    rc2, out2, err2, _ = run("audit", "verify-export", exp, "--key", p("team.key.pub"))
+    check("CTL-013", A, rc == 0 and rc2 == 0, f"export and verify: {rc} {err[:200]} {rc2} {out2[:200]}")
+    with open(exp, "ab") as fh:
+        fh.write(b"\n")
+    check("CTL-014", A, run("audit", "verify-export", exp)[0] == 1, "a changed export is noticed", sev="blocker")
+    rc, out, err, _ = run("incident", "report", "--since", "1d")
+    check("CTL-015", A, rc == 0 and "terraform destroy" in out and "qa run" in out and "verified" in out, f"incident report: rc={rc} {out[:300]} {err[:200]}")
+    rc, out, err, _ = run("evidence", "--framework", "all", "-o", p("evidence"))
+    check("CTL-016", A, rc == 0 and len(os.listdir(p("evidence"))) == 6 and "not a certification" in out, f"evidence: rc={rc} {out[:200]} {err[:200]}")
+    rc, out, err, _ = run("verify")
+    check("CTL-017", A, rc == 0, f"the log verifies after all of this: {out[:200]}")
+    sb.cleanup()
+
+
 # ---------------------------------------------------------------------------- main
 SECTIONS = [("cli", sec_cli_basics), ("check", sec_check_cmd), ("init", sec_init_install), ("hooks", sec_hooks),
             ("consistency", sec_consistency), ("run", sec_run_shell), ("audit", sec_audit), ("snapshots", sec_snapshots),
             ("rules", sec_rules), ("badge", sec_badge), ("config", sec_config), ("api", sec_api),
-            ("failures", sec_state_failures), ("claims", sec_readme_claims), ("races", sec_races), ("docs", sec_docs_claims)]
+            ("failures", sec_state_failures), ("claims", sec_readme_claims), ("races", sec_races), ("docs", sec_docs_claims), ("control", sec_control)]
 
 
 def main():

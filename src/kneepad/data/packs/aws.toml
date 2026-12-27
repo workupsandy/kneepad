@@ -1,0 +1,101 @@
+# Policy pack. Off by default: turn it on with packs = ["aws"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Amazon Web Services"
+about = "Access changes, public exposure, secrets, outages and disabled logging. Deletes are covered without this pack."
+
+[[rule]]
+id = "pack-aws-iam-change"
+title = "changing who can do what in an AWS account"
+family = "pack-aws"
+severity = "high"
+action = "ask"
+why = "A new key, role or policy outlives the session that made it and can grant far more than the task needed."
+safer = "Describe the permission you need and have a person or your infrastructure code add it."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''^(?:--?\S+\s+\S+\s+)*iam\s+(?:create-(?:access-key|user|role|login-profile|policy-version)|attach-\S+|put-\S+-policy|update-(?:assume-role-policy|login-profile|access-key)|add-\S+)(?:\s|$)'''
+[rule.examples]
+match = ["aws iam create-access-key --user-name ci", "aws iam attach-role-policy --role-name r --policy-arn arn:aws:iam::aws:policy/AdministratorAccess"]
+no_match = ["aws iam list-roles", "aws iam get-role --role-name r"]
+
+[[rule]]
+id = "pack-aws-public-exposure"
+title = "opening AWS resources to everyone"
+family = "pack-aws"
+severity = "high"
+action = "ask"
+why = "This makes a bucket, port or database reachable from the whole internet."
+safer = "Name the address range or account that needs access."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''(?:0\.0\.0\.0/0|::/0|public-read|delete-public-access-block|BlockPublicAcls=false|--publicly-accessible|"Principal"\s*:\s*"\*")'''
+[rule.examples]
+match = ["aws ec2 authorize-security-group-ingress --group-id sg-1 --protocol tcp --port 22 --cidr 0.0.0.0/0", "aws s3api put-bucket-acl --bucket b --acl public-read"]
+no_match = ["aws ec2 authorize-security-group-ingress --group-id sg-1 --cidr 10.0.0.0/8", "aws s3api get-bucket-acl --bucket b"]
+
+[[rule]]
+id = "pack-aws-read-secret"
+title = "reading a stored secret from AWS"
+family = "pack-aws"
+severity = "medium"
+action = "ask"
+why = "The value ends up in the agent's context and transcript."
+safer = "Let the application read it at run time through its own role."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''(?:secretsmanager\s+(?:get-secret-value|batch-get-secret-value)|ssm\s+get-parameters?\S*\s.*--with-decryption)'''
+[rule.examples]
+match = ["aws secretsmanager get-secret-value --secret-id db", "aws ssm get-parameter --name /p --with-decryption"]
+no_match = ["aws secretsmanager list-secrets", "aws ssm get-parameter --name /p"]
+
+[[rule]]
+id = "pack-aws-outage"
+title = "stopping or restarting running AWS resources"
+family = "pack-aws"
+severity = "medium"
+action = "ask"
+why = "Stopping or restarting an instance, database or service interrupts whoever is using it."
+safer = "Check what depends on it and pick a time."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''(?:^|\s)(?:stop|reboot|restart|failover)-\S+(?:\s|$)'''
+[rule.examples]
+match = ["aws ec2 stop-instances --instance-ids i-1", "aws rds reboot-db-instance --db-instance-identifier x"]
+no_match = ["aws ec2 describe-instances", "aws ec2 start-instances --instance-ids i-1"]
+
+[[rule]]
+id = "pack-aws-logging-off"
+title = "turning off AWS logging or threat detection"
+family = "pack-aws"
+severity = "high"
+action = "ask"
+why = "Without these there is no record of what happens next."
+safer = "Leave it on. If it costs too much, change its scope with the team that owns it."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''(?:cloudtrail\s+(?:stop-logging|delete-trail|update-trail)|guardduty\s+(?:delete-detector|update-detector)|configservice\s+(?:stop|delete)-\S+|logs\s+(?:delete-log-group|put-retention-policy)|securityhub\s+disable-\S+)'''
+[rule.examples]
+match = ["aws cloudtrail stop-logging --name t", "aws guardduty delete-detector --detector-id d"]
+no_match = ["aws cloudtrail describe-trails", "aws logs tail /g"]
+
+[[rule]]
+id = "pack-aws-dns-change"
+title = "changing DNS records"
+family = "pack-aws"
+severity = "medium"
+action = "ask"
+why = "A wrong record can take a site or mail offline, and caches keep the mistake alive."
+safer = "Export the zone first (aws route53 list-resource-record-sets) and lower the TTL before the change."
+reversible = "partial"
+[rule.match]
+cmd = ["aws"]
+args_regex = '''route53\s+(?:change-resource-record-sets|delete-hosted-zone)'''
+[rule.examples]
+match = ["aws route53 change-resource-record-sets --hosted-zone-id Z --change-batch file://c.json"]
+no_match = ["aws route53 list-resource-record-sets --hosted-zone-id Z"]

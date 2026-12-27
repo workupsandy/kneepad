@@ -123,12 +123,12 @@ def validate_rule_dict(d: dict, seen: set) -> List[str]:
     return errors
 
 
-def load_rules_text(text: str) -> List[Rule]:
+def load_rules_text(text: str, validate: bool = True) -> List[Rule]:
     data = tomllib.loads(text)
     raw_rules = data.get("rule", [])
     seen: set = set()
     errors: List[str] = []
-    for d in raw_rules:
+    for d in raw_rules if validate else ():
         errors.extend(validate_rule_dict(d, seen))
     if errors:
         raise ValueError("invalid footgun database:\n  " + "\n  ".join(errors))
@@ -147,12 +147,43 @@ def load_rules_text(text: str) -> List[Rule]:
     return rules
 
 
-def load_default_rules() -> List[Rule]:
+def load_default_rules(validate: bool = False) -> List[Rule]:
+    """The built-in rules. The test suite and ``kneepad doctor`` validate them; doing it again on every hook call would double its
+    start-up time. A damaged file still fails closed: reading or matching raises, and the hook turns that into a question."""
     base = resources.files("kneepad").joinpath("data")
     names = sorted(p.name for p in base.iterdir() if p.name.startswith("footguns") and p.name.endswith(".toml"))
     names.sort(key=lambda n: (n != "footguns.toml", n))  # core file first
     text = "\n\n".join(base.joinpath(n).read_text(encoding="utf-8") for n in names)
-    return load_rules_text(text)
+    return load_rules_text(text, validate)
+
+
+def available_packs() -> List[str]:
+    base = resources.files("kneepad").joinpath("data", "packs")
+    return sorted(p.name[:-5] for p in base.iterdir() if p.name.endswith(".toml"))
+
+
+def read_pack(name: str) -> dict:
+    """The parsed pack file: a [pack] table (title, about) and its rules."""
+    if name not in available_packs():
+        raise ValueError(f"unknown policy pack {name!r}; choose from {', '.join(available_packs())}")
+    return tomllib.loads(resources.files("kneepad").joinpath("data", "packs", name + ".toml").read_text(encoding="utf-8"))
+
+
+def load_packs(names: List[str], warnings: List[str]) -> List[Rule]:
+    """Rules of the packs the config turns on. A name this version does not have is reported, not fatal."""
+    out: List[Rule] = []
+    for name in dict.fromkeys(names):
+        try:
+            text = resources.files("kneepad").joinpath("data", "packs", name + ".toml").read_text(encoding="utf-8") if name in available_packs() else ""
+        except OSError:
+            text = ""
+        if text:
+            out.extend(load_rules_text(text, validate=False))
+        else:
+            msg = f"unknown policy pack {name!r} ignored"
+            if msg not in warnings:
+                warnings.append(msg)
+    return out
 
 
 REGEX_INPUT_CAP = 16384

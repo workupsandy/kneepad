@@ -9,10 +9,15 @@ Kneepad is built for one failure: a well-meaning agent (or a tired human) runnin
 - Unset or empty variables that turn `rm -rf $DIR/` into `rm -rf /`.
 - Hostile repositories: all git calls run with `core.fsmonitor=false`, and a project `.kneepad.toml` can only tighten policy.
 - Accidental or malicious edits to the audit log.
+- Commands decoded from base64 text the command itself contains, and anything else decoded straight into a shell.
+- MCP tool calls, through an agent's hook or the [gateway](CONTROL_PLANE.md#mcp-tools-and-the-gateway).
+- Changes to production, and reads of credentials outside the project, by shell commands and MCP tools.
+- An agent approving its own request, changing the team policy, or editing Kneepad's own files, by the common routes.
+- Changed, replayed, unsigned or expired team policies, and reused, stretched or forged approvals.
 
 ## Out of scope (not defended)
 
-- **Deliberate obfuscation.** Base64-decoded commands, `printf` assembled strings, `$'\x72m'`, indirect execution through `python -c "exec(...)"`, or building a script on the fly with variables Kneepad cannot resolve. Dynamic targets in `rm -r` are flagged, but arbitrary code is not decidable.
+- **Deliberate obfuscation.** Strings assembled by `printf` or character codes, decryption, a renamed binary, a Makefile or another build file the agent wrote, indirect execution through `python -c "exec(...)"`, or building a script on the fly with variables Kneepad cannot resolve. Dynamic targets in `rm -r` are flagged, but arbitrary code is not decidable.
 - **A compromised user account.** Anything that can run as you can delete the audit key and log. Kneepad is not a sandbox, container or permission system.
 - **Actions outside the hooked tools.** If the agent has a tool Kneepad does not see, it is not checked. The installer's matcher covers Bash, Write, Edit, MultiEdit, NotebookEdit and `mcp__*`.
 - **Agents with no pre-execution hook and no `$SHELL -c` path.** Kneepad cannot see what they do. `kneepad run` and `kneepad check` can be wired in by hand.
@@ -36,6 +41,13 @@ Kneepad is built for one failure: a well-meaning agent (or a tired human) runnin
 15. **Known gaps in what is snapshotted or asked.** A `>` redirect that overwrites an existing file, `sed -i`, and `tar --overwrite` or `unzip -o` into a system path are allowed without a snapshot. `git push --force-with-lease` is allowed by design. So is a secret piped into a login that reads stdin (`echo "$TOKEN" | docker login HOST --password-stdin`); Kneepad does not judge whether HOST should have it. Snapshot pruning walks every snapshot on each risky hook call; at about 6,000 files it costs about 70 ms and grows linearly. Cursor hooks cover shell and MCP calls but not file writes.
 16. **The coverage ledger is not evidence.** `seen.jsonl` is unsigned and unchained; anyone who can write your home directory can edit it, as they can the audit log. `kneepad coverage` finds gaps; it does not prove completeness. It reads Claude Code, Codex CLI and Cursor transcripts; Claude Code is matched exactly by call id, Codex and Cursor partly or wholly by counting, which can misplace or miss a gap, and their file layouts are not vendor-specified and may change. A CI gate built on it checks the machine it runs on, not developers' laptops. It judges old commands against the disk as it is now.
 
+17. **Policy and approvals hold as well as the place they are kept.** A user-level policy and a local approval live in the user's home directory, so anything with full control of that account can remove one or make the other. A `--system` policy holds against a user who is not an administrator; approvals with `require_signed` hold against anyone without an approver's key. On Windows, `enroll --system` limits the policy folder to administrators and refuses to continue if it cannot.
+18. **Production is recognised by name.** A production cluster called `blue` is not recognised. Add its name to `prod_markers`.
+19. **MCP tools are judged by name and arguments.** A tool called `process` that deletes things is not caught unless its arguments show it or you list it. Set `[mcp] unknown = "ask"`. The gateway covers stdio servers only, and trusts what a server says about itself only when that makes the check stricter.
+20. **Agents' file-reading tools are not hooked.** A credential read through Claude Code's Read tool is not seen.
+21. **A signed CI approval is bound to the repository and commit, not to one runner.** A second fresh runner on the same commit can use it again until it expires.
+22. **Notifications are one way.** A lost webhook message is recorded in the log and never changes the decision.
+
 ## Failure behaviour
 
 | situation | result |
@@ -45,8 +57,11 @@ Kneepad is built for one failure: a well-meaning agent (or a tired human) runnin
 | internal exception | `ask` |
 | snapshot could not be taken | `ask` (`snapshot-unavailable`) |
 | audit log cannot be written | decision unchanged, logging skipped |
+| gateway: internal error, or a message with more than one reading | the call is not sent |
+| team policy damaged or its signature invalid | last valid version enforced; with none, built-in rules and no local relaxations |
+| approval record missing, edited, expired or used | not approved |
 | invalid project config | ignored with a warning, protection stays on |
 
 ## "0 bugs"
 
-No one can honestly promise that. What exists instead: 612 automated tests, an example-driven rule database that cannot drift from its documentation, byte-level tamper fuzzing, randomized input fuzzing for crashes and slowness, and the explicit limits above. During development the test suite found and fixed real defects, including an audit-rotation crash, a pipeline walk-back miss in `curl | tee | sh`, and several rule false positives. More will turn up in real use.
+No one can honestly promise that. What exists instead: 786 automated tests, an example-driven rule database that cannot drift from its documentation, byte-level tamper fuzzing, randomized input fuzzing for crashes and slowness, and the explicit limits above. During development the test suite found and fixed real defects, including an audit-rotation crash, a pipeline walk-back miss in `curl | tee | sh`, and several rule false positives. More will turn up in real use.

@@ -1,0 +1,85 @@
+# Policy pack. Off by default: turn it on with packs = ["github"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "GitHub"
+about = "Visibility, secrets, merges, releases and direct API writes. Deleting a repository is covered without this pack."
+
+[[rule]]
+id = "pack-github-visibility"
+title = "making a repository public or changing its settings"
+family = "pack-github"
+severity = "high"
+action = "ask"
+why = "A private repository made public is copied within minutes. Making it private again does not undo that."
+safer = "Do it yourself in the repository settings."
+reversible = "no"
+[rule.match]
+cmd = ["gh"]
+args_regex = '''repo\s+(?:edit\b.*(?:--visibility|--default-branch|--allow-forking)|archive|rename)'''
+[rule.examples]
+match = ["gh repo edit --visibility public", "gh repo archive o/r"]
+no_match = ["gh repo view", "gh repo edit --description x"]
+
+[[rule]]
+id = "pack-github-secrets"
+title = "changing secrets, keys or variables"
+family = "pack-github"
+severity = "high"
+action = "ask"
+why = "Workflows use these to deploy, and `gh auth token` prints your own token."
+safer = "Set them yourself in the repository settings."
+reversible = "partial"
+[rule.match]
+cmd = ["gh"]
+args_regex = '''(?:^|\s)(?:secret|variable|ssh-key|gpg-key|deploy-key)\s+(?:set|delete|remove|add)|auth\s+(?:token|refresh)'''
+[rule.examples]
+match = ["gh secret set DEPLOY_KEY", "gh auth token"]
+no_match = ["gh secret list", "gh auth status"]
+
+[[rule]]
+id = "pack-github-merge"
+title = "merging a pull request"
+family = "pack-github"
+severity = "medium"
+action = "ask"
+why = "A merge often deploys, and --admin skips the reviews your team requires."
+safer = "Let a person merge after review."
+reversible = "partial"
+[rule.match]
+cmd = ["gh"]
+args_regex = '''pr\s+merge'''
+[rule.examples]
+match = ["gh pr merge 12 --admin", "gh pr merge 12 --squash"]
+no_match = ["gh pr view 12", "gh pr checks 12"]
+
+[[rule]]
+id = "pack-github-release"
+title = "publishing or removing a release, or running a workflow"
+family = "pack-github"
+severity = "medium"
+action = "ask"
+why = "Releases and workflow runs reach users and production."
+safer = "Let a person publish it."
+reversible = "partial"
+[rule.match]
+cmd = ["gh"]
+args_regex = '''(?:release\s+(?:create|delete|edit|upload)|workflow\s+(?:run|disable|enable)|run\s+(?:delete|cancel))'''
+[rule.examples]
+match = ["gh release create v1", "gh workflow run deploy.yml"]
+no_match = ["gh release list", "gh run view 1"]
+
+[[rule]]
+id = "pack-github-api-write"
+title = "writing through the GitHub API"
+family = "pack-github"
+severity = "high"
+action = "ask"
+why = "The raw API reaches settings that no other command names, such as branch protection."
+safer = "Use the specific gh command, or make the change on the website."
+reversible = "partial"
+[rule.match]
+cmd = ["gh"]
+args_regex = '''(?:^|\s)api\b.*(?:-X|--method)[= ]?(?:POST|PUT|PATCH|DELETE)'''
+[rule.examples]
+match = ["gh api -X DELETE repos/o/r/branches/main/protection"]
+no_match = ["gh api repos/o/r"]

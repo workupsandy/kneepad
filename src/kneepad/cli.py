@@ -13,7 +13,7 @@ import subprocess
 import sys
 from typing import List, Optional
 
-from . import integrations
+from . import cli_control, integrations
 from . import __version__
 from .adapters import ADAPTERS
 from .audit import AuditLog
@@ -21,12 +21,14 @@ from .badge import make_badge
 from . import coverage as cov
 from .config import load_config
 from .engine import Analyzer
+from .guard import Caller, decide, record
 from .hook import handle
+from .identity import headless
 from .integrations import TARGETS, install_target, uninstall_target
 from .installer import InstallError, has_stale_command, hook_command, install, installed_matchers, is_installed, settings_path, uninstall, MATCHER
 from .rules import load_default_rules, load_rules_text
 from .snapshots import SnapshotError, SnapshotStore
-from .util import kneepad_home, redact
+from .util import kneepad_home, printable, redact
 
 EXIT_ALLOW, EXIT_ASK, EXIT_DENY = 0, 10, 20
 
@@ -36,6 +38,8 @@ def _print_decision(d, as_json: bool) -> None:
         print(json.dumps(d.to_dict(), indent=2))
         return
     print(f"decision: {d.action.upper()}" + ("  (monitor mode: not enforced)" if d.mode == "monitor" else ""))
+    if d.impact:
+        print(f"if it is a mistake: {d.impact}, {d.impact_reason}")
     if not d.findings:
         print("no findings")
     for f in d.findings:
@@ -172,10 +176,13 @@ def cmd_log(args) -> int:
     for e in entries:
         d = e.get("data")
         d = d if isinstance(d, dict) else {}
-        extra = d.get("command") or d.get("path") or ""
+        ok = d.get("approval") if isinstance(d.get("approval"), dict) else {}
+        extra = d.get("command") or d.get("path") or d.get("arguments") or " ".join(str(d[k]) for k in ("note", "request", "approver", "reason") if d.get(k))
+        if ok:
+            extra = f"[allowed by {ok.get('approver')}, {ok.get('method')}] {extra}"
         findings = d.get("findings")
         rules = ",".join(str(f.get("rule", "?")) for f in findings if isinstance(f, dict)) if isinstance(findings, list) else ""
-        print(f"{str(e.get('seq', '?')):>5} {e.get('ts', '?')} {str(e.get('event', '?')):<9} {str(d.get('action', '')):<6} {rules} {extra}"[:200])
+        print(f"{str(e.get('seq', '?')):>5} {e.get('ts', '?')} {str(e.get('event', '?')):<9} {str(d.get('action', '')):<6} {rules} {printable(str(extra))}"[:200])
     return 0
 
 
@@ -372,7 +379,7 @@ def run_doctor(cwd: str) -> List[tuple]:
     home = kneepad_home()
     items.append((sys.version_info >= (3, 11), "Python >= 3.11", sys.version.split()[0]))
     try:
-        rules = load_default_rules()
+        rules = load_default_rules(validate=True)
         items.append((True, "footgun database loads and validates", f"{len(rules)} rules"))
     except Exception as exc:
         items.append((False, "footgun database", str(exc)[:200]))
@@ -458,6 +465,11 @@ def run_doctor(cwd: str) -> List[tuple]:
     for w in cfg.warnings:
         items.append((None, "config warning", w))
     items.append((True if cfg.mode == "enforce" else None, "mode", cfg.mode))
+    pol = cfg.policy
+    if pol.enrolled:
+        items.append((pol.state == "active" or (None if pol.state == "expired" else False), "team policy", f"{pol.label()} from {pol.source}"))
+    elif any(e.get("event") == "policy" for e in log.read_all()[-5000:]):
+        items.append((None, "team policy", "the audit log shows this machine had one, and it does not any more"))
     return items
 
 
@@ -531,38 +543,33 @@ def _vet_command(text: str, tool: str, interactive_ask: bool) -> int:
     stderr instead of being swallowed.
     """
     cfg = load_config(os.getcwd())
-    d = Analyzer(config=cfg, cwd=os.getcwd()).analyze_shell(text)
-    refused = False
-    if d.action in ("deny", "ask") and cfg.mode != "monitor":
-        print(d.reason(), file=sys.stderr)
-        if d.action == "deny":
+    az = Analyzer(config=cfg, cwd=os.getcwd())
+    d = az.analyze_shell(text)
+    person = interactive_ask and sys.stdin.isatty() and not headless()
+    who = Caller(tool, can_ask=person)
+    got = decide(az, d, "bash", tool, text, who, kneepad_home(), write=False)
+    refused, extra = False, {}
+    if got.action != "allow":
+        print(got.reason, file=sys.stderr)
+        if got.snapshot_error:
+            print(f"kneepad: snapshot failed ({got.snapshot_error}); refusing to run.", file=sys.stderr)
             refused = True
-        elif interactive_ask and sys.stdin.isatty():
+        elif got.action == "deny":
+            refused = True
+        elif person:
             refused = input("Run it anyway? [y/N] ").strip().lower() != "y"
+            extra["answer"] = "no" if refused else "yes"
         else:
             print("Not a terminal, so Kneepad cannot ask. Refusing." if interactive_ask else "Kneepad blocked this command.",
                   file=sys.stderr)
             refused = True
-    snaps: List[str] = []
-    if not refused and d.plans:
-        try:
-            store = SnapshotStore()
-            for p in d.plans:
-                sid = store.create(p)["id"]
-                snaps.append(sid)
-                print(f"kneepad: snapshot {sid}", file=sys.stderr)
-        except SnapshotError as exc:
-            print(f"kneepad: snapshot failed ({exc}); refusing to run.", file=sys.stderr)
-            refused = True
-    try:
-        AuditLog().append("decision", {
-            "tool": tool, "action": d.action, "mode": cfg.mode, "refused": refused, "cwd": os.getcwd(),
-            "command": redact(text, 2000), "snapshots": snaps,
-            "findings": [{"rule": f.rule_id, "severity": f.severity, "action": f.action, "detail": redact(f.detail, 300)}
-                         for f in d.findings]})
-    except Exception as exc:
-        print(f"kneepad: warning: could not write the audit log ({type(exc).__name__}: {exc}). "
-              "Continuing, but this decision is not recorded.", file=sys.stderr)
+    elif got.approval:
+        print(f"kneepad: allowed by {got.approval['approver']} ({got.approval['method']} {got.approval['id']})", file=sys.stderr)
+    for sid in got.snapshots:
+        print(f"kneepad: snapshot {sid}", file=sys.stderr)
+    record(az, d, "bash", tool, text, who, kneepad_home(), got, {"refused": refused, **extra})
+    if got.log_error:
+        print(f"kneepad: warning: could not write the audit log ({got.log_error}). Continuing, but this decision is not recorded.", file=sys.stderr)
     return 126 if refused else 0
 
 
@@ -722,6 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", default="kneepad-badge.svg")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_badge)
+    cli_control.register(sub)
     return p
 
 

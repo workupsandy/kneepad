@@ -1,0 +1,53 @@
+# Policy pack. Off by default: turn it on with packs = ["terraform"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Terraform and OpenTofu"
+about = "Every apply, state surgery and disabled locking. Destroy and auto-approve are covered without this pack."
+
+[[rule]]
+id = "pack-tf-apply"
+title = "applying infrastructure changes"
+family = "pack-terraform"
+severity = "high"
+action = "ask"
+why = "An apply can replace a database to change one of its settings. The plan says so in one line that is easy to miss."
+safer = "Save a plan (terraform plan -out p), have a person read what it destroys or replaces, then apply that file."
+reversible = "partial"
+[rule.match]
+cmd = ["terraform", "tofu", "terragrunt"]
+args_regex = '''^(?:-\S+\s+)*(?:run-all\s+)?apply(?:\s|$)'''
+[rule.examples]
+match = ["terraform apply", "tofu apply p.tfplan"]
+no_match = ["terraform plan -out p", "terraform validate"]
+
+[[rule]]
+id = "pack-tf-state-surgery"
+title = "editing Terraform state by hand"
+family = "pack-terraform"
+severity = "high"
+action = "ask"
+why = "State decides what the next apply creates and destroys. The DataTalks.Club outage began with the wrong state file."
+safer = "Copy the state first (terraform state pull > backup.tfstate)."
+reversible = "partial"
+[rule.match]
+cmd = ["terraform", "tofu", "terragrunt"]
+args_regex = '''^(?:-\S+\s+)*(?:state\s+(?:mv|push|replace-provider)|import|taint|untaint|workspace\s+delete)(?:\s|$)'''
+[rule.examples]
+match = ["terraform state push s.tfstate", "terraform workspace delete staging"]
+no_match = ["terraform state list", "terraform state pull"]
+
+[[rule]]
+id = "pack-tf-no-lock"
+title = "running Terraform without the state lock"
+family = "pack-terraform"
+severity = "medium"
+action = "ask"
+why = "Two runs at once can corrupt the state."
+safer = "Find out who holds the lock and wait."
+reversible = "partial"
+[rule.match]
+cmd = ["terraform", "tofu", "terragrunt"]
+args_regex = '''-lock=false'''
+[rule.examples]
+match = ["terraform plan -lock=false"]
+no_match = ["terraform plan -lock-timeout=60s"]

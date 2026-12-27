@@ -1,0 +1,53 @@
+# Policy pack. Off by default: turn it on with packs = ["vercel"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Vercel"
+about = "Production deployments, environment variables and domains. Removing a project is covered without this pack."
+
+[[rule]]
+id = "pack-vercel-prod"
+title = "changing what production serves"
+family = "pack-vercel"
+severity = "medium"
+action = "ask"
+why = "Visitors get it at once."
+safer = "Deploy a preview, look at it, then have a person promote it."
+reversible = "partial"
+[rule.match]
+cmd = ["vercel", "vc"]
+args_regex = '''(?:--prod(?:uction)?(?:\s|$)|--target[= ]production|^(?:promote|rollback)\b|alias\s+(?:set|rm|remove)|rolling-release)'''
+[rule.examples]
+match = ["vercel --prod", "vercel promote dpl_1"]
+no_match = ["vercel deploy", "vercel ls"]
+
+[[rule]]
+id = "pack-vercel-env"
+title = "reading or changing environment variables"
+family = "pack-vercel"
+severity = "high"
+action = "ask"
+why = "env pull writes every secret to a local file, and a removed variable breaks the next deployment."
+safer = "Change variables yourself in the dashboard."
+reversible = "partial"
+[rule.match]
+cmd = ["vercel", "vc"]
+args_regex = '''^env\s+(?:add|rm|remove|pull|update)'''
+[rule.examples]
+match = ["vercel env rm API_KEY production", "vercel env pull .env.local"]
+no_match = ["vercel env ls"]
+
+[[rule]]
+id = "pack-vercel-domains"
+title = "changing domains or DNS"
+family = "pack-vercel"
+severity = "high"
+action = "ask"
+why = "A wrong record can take a site or mail offline."
+safer = "Change it yourself in the dashboard."
+reversible = "partial"
+[rule.match]
+cmd = ["vercel", "vc"]
+args_regex = '''^(?:domains|dns|certs)\s+(?:add|rm|remove|move|import|transfer-in|buy|issue)'''
+[rule.examples]
+match = ["vercel domains rm example.com", "vercel dns add example.com @ A 1.2.3.4"]
+no_match = ["vercel domains ls"]

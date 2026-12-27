@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kneepad"
-version = "0.3.11"
-description = "A local safety layer for AI coding agents that checks destructive commands, creates selected safety snapshots, and keeps a tamper-evident audit log."
+version = "0.3.12"
+description = "Safety, approval and audit control plane for AI coding agents: deterministic checks outside the model, signed team policies, one-action approvals, an MCP gateway, safety copies and a tamper-evident log."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -20,6 +20,10 @@ keywords = [
   "shell",
   "devtools",
   "safety",
+  "mcp",
+  "audit-log",
+  "policy",
+  "claude-code",
 ]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -56,4 +60,4 @@ kneepad-shell = "kneepad.cli:shell_main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-kneepad = ["data/*.toml", "py.typed"]
+kneepad = ["data/*.toml", "data/packs/*.toml", "data/bench/*.toml", "py.typed"]
