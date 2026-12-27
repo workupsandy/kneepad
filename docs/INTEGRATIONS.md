@@ -25,9 +25,10 @@ Until the second level is reached for an integration, treat it as unproven in pr
 | Cline | `kneepad init --target cline` | `PreToolUse` script (macOS and Linux) | no | denies | Contract-tested |
 | Anything else with a command hook | add `kneepad hook generic` | JSON `{"command","cwd"}` on stdin, exit 2 blocks | n/a | denies | Contract-tested |
 | Any agent that runs `$SHELL -c` | `SHELL=$(which kneepad-shell)` or `kneepad shell -c ...` | shell wrapper, exit 126 | n/a | blocks | Tested with a stub shell, not with a vendor app |
+| Any MCP client, for local (stdio) servers | `kneepad mcp wrap CONFIG.json` | gateway in front of the server | n/a | returns an MCP error with the reason | Tested with a stub server, not with a vendor app |
 | Your own agent (LangChain, OpenAI Agents SDK, CrewAI, custom loops) | `from kneepad.api import guard, check_command` | in-process | n/a | raises `KneepadBlocked` | Unit-tested |
 
-Why "ask" becomes "deny" where the vendor has no ask: if a hook answers something the vendor does not understand, some tools continue the tool call (Codex does, per its docs). Failing open is worse than blocking, so Kneepad answers a hard deny and tells you in the message to run the command yourself if you meant it.
+Why "ask" becomes "deny" where the vendor has no ask: if a hook answers something the vendor does not understand, some tools continue the tool call (Codex does, per its docs). Failing open is worse than blocking, so Kneepad answers a hard deny and gives an id. `kneepad approve ID` in your own terminal lets that exact action through once (see [CONTROL_PLANE.md](CONTROL_PLANE.md#approvals)).
 
 ## Cursor notes
 
@@ -61,4 +62,4 @@ Cursor's security team confirmed this guidance for guard hooks (December 2026). 
 ## Not supported yet
 
 - **Windsurf, Aider, Continue, Amp, Roo Code, Zed, JetBrains Junie and others:** their hook contracts were not verified, so there is no adapter. The generic adapter and the shell wrapper may work. If you know the contract, an adapter is about 30 lines in `adapters.py` (see `CONTRIBUTING.md`).
-- **MCP proxy:** Kneepad checks MCP tool calls when an agent's hook passes them in (Claude Code, Cursor), judging by tool name and input. It is not a standalone proxy between an agent and an MCP server.
+- **MCP servers over HTTP:** the gateway covers servers started over stdio. For HTTP servers Kneepad depends on the agent's hook (Claude Code and Cursor document that they pass MCP calls to it; the others are not verified).

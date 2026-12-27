@@ -14,9 +14,13 @@ Design rules:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 import fnmatch
 import glob
+import hashlib
+import itertools
 import ntpath
 import os
 import posixpath
@@ -25,10 +29,11 @@ import sys
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from . import braces, sqlscan, winshell
+from . import braces, envaware, impact, mcptools, sqlscan, winshell
 from .argvtools import INTERPRETERS, SHELLS, ParsedArgv, cmd_name, parse_argv, strip_wrappers
 from .config import Config, stronger
-from .rules import ACTION_RANK, Rule, load_default_rules, match_argv, REGEX_INPUT_CAP
+from .policy import floor
+from .rules import ACTION_RANK, Rule, load_default_rules, load_packs, match_argv, REGEX_INPUT_CAP
 from .shellparse import MAX_DEPTH, MAX_SRC, RESERVED, Cmd, Word, is_assignment, iter_nested, parse
 from .snapshots import SnapshotError, SnapshotPlan, estimate_size, git, git_toplevel, list_git_clean_paths
 from .util import redact, kneepad_home, user_home
@@ -138,7 +143,7 @@ HARMLESS_DEVICES = frozenset({"/dev/null", "/dev/zero", "/dev/full", "/dev/stdou
                               "/dev/tty", "/dev/random", "/dev/urandom"})
 # Only destructive infrastructure and data rules are escalated by a "production" marker.
 PROD_FAMILIES = frozenset({"database", "kubernetes", "iac", "aws", "gcp", "azure", "digitalocean", "heroku", "fly",
-                           "railway", "supabase", "vercel", "migrations", "docker"})
+                           "railway", "supabase", "vercel", "migrations", "docker", "mcp"})
 ENV_EXAMPLE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 BLOCK_DEVICE_RE = re.compile(r"^/dev/(?:sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|disk\d|rdisk\d|loop\d|md\d|dm-\d)")
 SAFE_FIND_PATTERNS = [
@@ -147,7 +152,7 @@ SAFE_FIND_PATTERNS = [
 ]
 RUNNERS = {
     "bundle": {"exec"}, "poetry": {"run"}, "pipenv": {"run"}, "uv": {"run"}, "pdm": {"run"},
-    "rye": {"run"}, "pnpm": {"exec", "dlx"}, "yarn": {"exec", "dlx"}, "npm": {"exec"}, "bun": {"x"},
+    "rye": {"run"}, "pipx": {"run"}, "pnpm": {"exec", "dlx"}, "yarn": {"exec", "dlx"}, "npm": {"exec"}, "bun": {"x"},
 }
 SQL_KIND_TO_RULE = {
     sqlscan.SQL_DROP_DATABASE: "sql-drop-database", sqlscan.SQL_DROP_TABLE: "sql-drop-table",
@@ -161,6 +166,36 @@ _STRING_LITERAL_RE = re.compile(
     r'"""(.*?)"""|\'\'\'(.*?)\'\'\'|"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'', re.S
 )
 _CODE_RM_RE = re.compile(r"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+(?:--\s+)?(?:/|~|\$HOME)(?:\s|['\"]|$|\*|/)")
+# Recursive deletes in Python, Node and Ruby, with a literal path or the language's name for the home directory.
+_CODE_DELETE_RE = re.compile(
+    r"""\b(?:rmtree|rimraf(?:\.sync)?|rmSync|rmdirSync|removeSync|emptyDirSync|rm_rf|rm_r|remove_entry_secure)\(\s*(?:['"]([^'"\n]{1,400})['"]|"""
+    r"""((?:os\.path\.expanduser|os\.path\.expandvars)\(\s*['"](?:~|\$HOME)['"]\s*\)|(?:pathlib\.)?Path\.home\(\)|(?:require\(['"]os['"]\)|os)\.homedir\(\)"""
+    r"""|process\.env\.HOME|os\.environ(?:\[['"]HOME['"]\]|\.get\(['"]HOME['"]\))|Dir\.home|ENV\[['"]HOME['"]\])\s*[,)])""")
+_SELF_APPROVE_RE = re.compile(r"""\bkneepad(?:-shell|\.exe|\.cli)?["',\s]+(?:approve|break-glass|policy["',\s]+(?:enroll|leave))\b""")
+_TEXT_COMMANDS = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "git", "gh", "glab", "cat", "sed", "awk", "gawk", "less", "more", "head", "tail",
+                            "man", "ls", "curl", "wget", "jq", "say", "notify-send", "logger", "claude", "codex", "gemini"} | SHELLS)  # what shells run is judged by itself
+_TMUX_RUN = frozenset({"new-session", "new", "new-window", "neww", "split-window", "splitw", "respawn-pane", "respawnp", "respawn-window", "send-keys", "send", "run-shell", "run",
+                       "if-shell", "popup", "display-popup"})
+_CODE_HOME_RE = re.compile(r"expanduser|homedir\(|Path\.home\(|Dir\.home|\bHOME\b|USERPROFILE")
+_CODE_DECODE_RE = re.compile(r"""b(?:64|32|16)decode|decode_base64|unhexlify|fromhex\(|\batob\(|Buffer\.from\([^\n]{0,2000}?['"](?:base64|hex)['"]|decode64|codecs\.decode""")
+_CODE_RUN_RE = re.compile(r"\b(?:os\.system|os\.popen|os\.exec\w*|subprocess|pty\.spawn|execSync|spawnSync|spawn|execFile|child_process|exec|eval|system|popen|Open3)\b")
+_PRINTF_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{1,2})|0?([0-7]{1,3})|([ntr\\]))")
+
+
+def _unescape(text: str) -> str:
+    """What ``printf`` and ``echo -e`` print for the escapes that can spell a command."""
+    def one(m: "re.Match[str]") -> str:
+        if m.group(1):
+            return chr(int(m.group(1), 16))
+        return chr(int(m.group(2), 8) & 255) if m.group(2) else {"n": "\n", "t": "\t", "r": "\r", "\\": "\\"}[m.group(3)]
+    return _PRINTF_ESCAPE.sub(one, text)
+
+
+_OWN_API_RE = re.compile(r"\b(?:approve|store_signed|make_token|break_glass|enroll|prune|_consume|ensure_key)\(")
+_OWN_DIR_RE = re.compile(r"\.kneepad(?![\w.-])")
+_CODE_WRITE_RE = re.compile(
+    r"""\bopen\([^\n]{0,300}?,\s*(?:mode\s*=\s*)?['"][rbt]*[wax+]|\b(?:write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync"""
+    r"""|remove|removeSync|rename|renameSync|replace|truncate|truncateSync|copyfile|copyFileSync|move|rmtree|rmSync|rm_rf)\(""")
 _CODE_RMTREE_RE = re.compile(r"""(?:shutil\.rmtree|rimraf|fs\.rmSync|rmtree)\(\s*['"](/|~)['"]""")
 
 
@@ -195,10 +230,15 @@ class Decision:
     plans: List[SnapshotPlan] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
     mode: str = "enforce"
+    commands: List[str] = field(default_factory=list)  # the simple commands found inside the text, after unwrapping
+    inputs: Dict[str, str] = field(default_factory=dict)  # files the analysis read, with their SHA-256
+    production: List[str] = field(default_factory=list)  # what says this targets production
+    impact: str = ""  # reversible, costly or irreversible
+    impact_reason: str = ""
 
     def to_dict(self) -> dict:
         return {
-            "action": self.action, "mode": self.mode,
+            "action": self.action, "mode": self.mode, "impact": self.impact, "production": self.production,
             "findings": [f.to_dict() for f in self.findings],
             "snapshots": [p.kind for p in self.plans], "notes": self.notes,
         }
@@ -217,6 +257,8 @@ class Decision:
             lines.append(f"  Safer: {f.safer}")
             if f.recipe:
                 lines.append(f"  Back up first: {f.recipe}")
+        if self.impact:
+            lines.append(f"  If it is a mistake: {self.impact}, {self.impact_reason}.")
         if len(top) > limit:
             lines.append(f"  (+{len(top) - limit} more findings. Run: kneepad check '<command>' for the full list.)")
         if self.action == "deny":
@@ -265,6 +307,20 @@ def _is_dry_run(pa: ParsedArgv) -> bool:
     return False
 
 
+def _is_decoder(words: List[Word]) -> bool:
+    """Commands whose output cannot be read off their input here: decoders, and the two filters used to scramble text."""
+    name, args = cmd_name(words[0].text), [w.text for w in words[1:]]
+    if name == "tr":
+        return not any(re.fullmatch(r"-[a-zA-Z]*[ds][a-zA-Z]*", a) for a in args)
+    if name in ("base64", "gbase64", "base32", "basenc"):
+        return any(re.fullmatch(r"--d(?:e(?:c(?:o(?:d(?:e)?)?)?)?)?|-[a-zA-Z]*[dD][a-zA-Z]*", a) for a in args)
+    if name == "xxd":
+        return any(re.fullmatch(r"-r|-revert|-[a-z]*r[a-z]*", a) for a in args)
+    if name == "openssl":
+        return "-d" in args and bool({"enc", "base64"} & set(args) or any(a.startswith("-aes") for a in args))
+    return name in ("uudecode", "rev")
+
+
 class _PathSet:
     """Directories, for asking many times whether a path is one of them or lies below one."""
 
@@ -286,9 +342,9 @@ class Analyzer:
         home: Optional[str] = None,
         platform: Optional[str] = None,
     ) -> None:
-        self.rules = rules if rules is not None else load_default_rules()
-        self.by_id: Dict[str, Rule] = {r.id: r for r in self.rules}
         self.cfg = config or Config()
+        self.rules = list(rules) if rules is not None else load_default_rules() + load_packs(self.cfg.packs, self.cfg.warnings)
+        self.by_id: Dict[str, Rule] = {r.id: r for r in self.rules}
         self.plat = platform or sys.platform
         c0 = cwd or os.getcwd()
         h0 = home or user_home()
@@ -299,6 +355,7 @@ class Analyzer:
         # could never match its own home/cwd against POSIX targets.
         self.cwd = ntpath.normpath(c0) if winshell.looks_windows(c0) else posixpath.normpath(
             c0 if posixpath.isabs(c0) else posixpath.join(os.getcwd().replace("\\", "/"), c0))
+        self.start_cwd = self.cwd
         self.home = ntpath.normpath(h0) if winshell.looks_windows(h0) else posixpath.normpath(h0)
         self.env = dict(env) if env is not None else dict(os.environ)
         self._dsl = [r for r in self.rules if not r.virtual and "raw_regex" not in r.match and r.family != "windows"]
@@ -329,15 +386,22 @@ class Analyzer:
         self._seen: set = set()
         self._follow_cd = True
         self._cd_moved = False
+        self._db_texts: List[str] = []
+        self._decode_depth = 0
         # Files written by a downloader earlier in this same command. Executing
         # one later in the command is curl|sh with an extra step, not a script
         # anyone has read.
         self._downloaded: set = set()
+        self._decoded: set = set()
+        self.contexts: Dict[str, str] = {}
         # Resolved directories. Nothing runs during an analysis, so a directory resolves the same way throughout one; the
         # next analysis starts empty and sees any link made in between.
         self._real_dirs: Dict[str, str] = {}
         self._rules_seen: Dict[str, List[Rule]] = {}
         self._own_state = _PathSet([self._ci(self._unpriv(kneepad_home()))])
+        self.commands: List[str] = []
+        self.inputs: Dict[str, str] = {}
+        self.production: List[str] = []
 
     def _rules_for(self, name: str) -> List[Rule]:
         """The argv rules that can match a command called ``name``, in database order."""
@@ -350,7 +414,7 @@ class Analyzer:
 
     def emit(self, rule_id: str, detail: str = "", plan: Optional[SnapshotPlan] = None, note: str = "") -> None:
         r = self.by_id[rule_id]
-        if rule_id in self.cfg.disable_rules and not r.no_override:
+        if rule_id in self.cfg.disable_rules and not r.no_override and rule_id not in self.cfg.mandatory:
             return
         if self._script_depth > 0 and (r.severity in ("low", "medium") or plan is not None):
             self.notes.append(f"{rule_id} inside a followed script was not enforced (only high and critical findings are)")
@@ -362,6 +426,7 @@ class Analyzer:
         esc = self.cfg.escalations.get(rule_id)
         if esc:
             action = stronger(action, esc)
+        action = floor(self.cfg.mandatory, rule_id, action)
         # The plan is part of the key: ``detail`` is truncated, and two different safety copies must never collapse into one.
         what = None if plan is None else (plan.kind, plan.cwd, plan.repo, tuple(plan.paths), tuple(plan.branches))
         key = (rule_id, detail, what)
@@ -460,7 +525,7 @@ class Analyzer:
             return True
         return bool(re.fullmatch(r"/(?:users|home)/[^/]+", q))
 
-    def analyze_mcp(self, tool_name: str, tool_input: object) -> Decision:
+    def analyze_mcp(self, tool_name: str, tool_input: object, hint: str = "") -> Decision:
         self._reset()
         strings: List[Tuple[str, str]] = []
         _collect_strings(tool_input, "", strings, [0])
@@ -468,10 +533,11 @@ class Analyzer:
         if re.search(r"sql|query|database|(?<![a-z0-9])db(?![a-z0-9])|postgres|mysql|sqlite|supabase|neon|planetscale|snowflake|bigquery|execute", lname):
             for _k, s in strings:
                 self._scan_sql_like(s)
-        if re.search(r"shell|bash|terminal|run_command|exec|command", lname):
-            for k, s in strings:
-                if k.split(".")[-1].lower() in ("command", "cmd", "script", "code", "args", "input"):
-                    self._walk_command(s[:MAX_SRC])
+        runs_commands = re.search(r"shell|bash|terminal|run_command|exec|command", lname)
+        for k, s in strings:
+            key = k.split(".")[-1].lower()
+            if (runs_commands and key in ("command", "cmd", "script", "code", "args", "input")) or mcptools.is_cli_text(key, s):
+                self._walk_command(s[:MAX_SRC])
         if re.search(r"mongo", lname):
             for _k, s in strings:
                 self._scan_mongo_like(s)
@@ -492,6 +558,7 @@ class Analyzer:
                     if only_copies and leaf in ("source", "src", "old_path") and self._protected_reason(ap) == "system path":
                         continue  # copying /etc/hosts reads it; copying ~/.ssh/id_rsa is still checked
                     self._check_write_target(ap, into=only_creates or leaf in ("destination", "dest", "new_path"))
+        mcptools.check(self, tool_name, strings, hint)
         return self._finish(" ".join(s for _k, s in strings)[:MAX_SRC])
 
     # ------------------------------------------------------------------ finish
@@ -509,6 +576,12 @@ class Analyzer:
             if prod and f.action == "ask" and f.severity in ("high", "critical") and r.family in PROD_FAMILIES:
                 f.action = "deny"
                 f.note = (f.note + " " if f.note else "") + "Escalated to deny: the command mentions production."
+            elif self.production and f.action == "ask" and (r.family in PROD_FAMILIES or r.id == "env-production-change"):
+                if self.cfg.production == "deny":
+                    f.action = "deny"
+                    f.note = (f.note + " " if f.note else "") + "Your settings deny changes to production."
+                elif r.id != "env-production-change":
+                    f.note = (f.note + " " if f.note else "") + f"This targets production: {self.production[0]}."
         for pat in self.cfg.allow_patterns:
             try:
                 hit = re.search(pat, raw_text)
@@ -516,7 +589,7 @@ class Analyzer:
                 continue
             if hit:
                 for f in self.findings:
-                    if not self.by_id[f.rule_id].no_override and f.action != "allow":
+                    if not self.by_id[f.rule_id].no_override and f.action != "allow" and f.rule_id not in self.cfg.mandatory:
                         f.action = "allow"
                         f.note = (f.note + " " if f.note else "") + f"Allowed by allow_patterns {pat!r}."
         action = "allow"
@@ -531,7 +604,9 @@ class Analyzer:
                     if key not in seen_plans:
                         seen_plans.add(key)
                         plans.append(f.plan)
-        return Decision(action=action, findings=self.findings, plans=plans, notes=self.notes, mode=self.cfg.mode)
+        level, why = impact.classify(self.findings)
+        return Decision(action=action, findings=self.findings, plans=plans, notes=self.notes, mode=self.cfg.mode,
+                        commands=self.commands, inputs=dict(self.inputs), production=self.production, impact=level, impact_reason=why)
 
     # ------------------------------------------------------------------- walk
     def _walk_command(self, src: str) -> None:
@@ -580,10 +655,23 @@ class Analyzer:
                 names.append(cmd_name(n[0].text))
         return names
 
+    def _check_credential_input(self, cmd: Cmd, target: Word) -> None:
+        """``cat < file``, but also ``done < file``, ``} < file`` and ``$(< file)``, where the shell itself does the reading."""
+        norm, _m = strip_wrappers(cmd.argv)
+        name = cmd_name(norm[0].text) if norm else ""
+        if name in self._NET_SENDERS or name in ("ssh-add", "ssh-keygen"):  # the first is reported as sending it away
+            return
+        text, dyn = self._expand_word(target)
+        why = "" if dyn else envaware.credential_file(self, text, ENV_EXAMPLE_SUFFIXES)
+        if why:
+            self.emit("credential-read", f"{name} < {why}".strip()[:200])
+
     def _check_redirect_subs_and_downloads(self, pa: ParsedArgv, cmd: Cmd) -> None:
         for op, target in cmd.redirects:
             for sub in target.subs:
                 names = self._sub_names(sub)
+                if (pa.name in SHELLS or pa.name in INTERPRETERS or pa.name in ("source", ".")) and self._decodes(sub):
+                    self.emit("decoded-to-shell", f"{pa.name} fed by {names[-1] if names else 'a decoder'} via redirection")
                 if pa.name in SHELLS or pa.name in INTERPRETERS:
                     if any(n in DOWNLOADERS for n in names):
                         self.emit("net-pipe-to-shell", f"{pa.name} fed by {names[0] if names else 'downloader'} via redirection")
@@ -593,6 +681,8 @@ class Analyzer:
                 text, dyn = self._expand_word(target)
                 if not dyn:
                     self._downloaded.add(self._abs(self._tilde(text)))
+            if op in (">", ">>", ">|") and target.text and not target.subs and _is_decoder(pa.words) and pa.name != "tr":
+                self._decoded.add(self._abs(self._tilde(target.text)))
             if pa.name in self._NET_SENDERS and op == "<" and self._CRED_TEXT_RE.search(target.text):
                 self.emit("env-and-secrets-exfil", f"{pa.name} stdin from {target.text}"[:160])
         if pa.name in DOWNLOADERS:
@@ -648,6 +738,8 @@ class Analyzer:
         for op, target in cmd.redirects:
             if op in (">", ">>", ">|", "&>", "&>>", "<>", ">&"):
                 self._check_redirect(target)
+            elif op == "<" and target.text and not target.subs:
+                self._check_credential_input(cmd, target)
         words = cmd.argv
         if not words:
             return
@@ -725,6 +817,10 @@ class Analyzer:
 
     # ---------------------------------------------------------- per-command
     def _analyze_pa(self, pa: ParsedArgv, cmd: Optional[Cmd], cmds: Optional[List[Cmd]], idx: int, depth: int) -> None:
+        if len(self.commands) < 20 and self._script_depth == 0:
+            self.commands.append(" ".join([pa.name, *pa.tokens])[:500])
+        if "kneepad" in pa.name or "kneepad" in pa.argstr:
+            self._check_self_approval(pa)
         if len(pa.argstr) > REGEX_INPUT_CAP:
             self.emit("cmd-oversized", f"{pa.name}: {len(pa.argstr)} characters of arguments")
         # `tool --help` / `tool --version` as the first argument only prints text for every tool we know.
@@ -741,6 +837,7 @@ class Analyzer:
             self._h_rm(pa)
         elif name == "find":
             self._h_find(pa, depth)
+            self._h_reader(pa)
         elif name == "git":
             self._h_git(pa)
         elif name in ("chmod", "chown", "chgrp"):
@@ -761,9 +858,56 @@ class Analyzer:
             self._h_interpreter(pa, stdin_texts)
         elif name in SQL_CLIENTS or name in MONGO_CLIENTS or name in REDIS_CLIENTS:
             self._h_db(pa, stdin_texts, unreadable)
+        elif name in envaware.READERS or name in envaware.READERS_CI:
+            self._h_reader(pa)
+        elif name in ("script", "tmux", "screen", "socat", "expect"):
+            self._h_terminal(pa, depth)
         elif ("/" in pa.raw0 or pa.raw0.startswith(".")) and name not in ("rm",) and pa.raw0 not in (".", ".."):
             self._follow_script(pa.raw0, depth)
         self._h_runners(pa, depth)
+        envaware.check(self, pa, cmd, stdin_texts + self._db_texts)
+        envaware.note_context(self, pa)
+        self._db_texts = []
+
+    def _check_self_approval(self, pa: ParsedArgv) -> None:
+        """Approving through something that supplies a terminal (``script``, ``tmux``, ``expect``), or with the verb in a variable."""
+        if pa.name in ("kneepad", "kneepad-shell"):
+            w = pa.pos_words[0] if pa.pos_words else None
+            if w is not None and w.has_var:
+                text, dyn = self._expand_word(w)
+                if text.split(" ")[0] in ("approve", "break-glass", "policy"):
+                    self.emit("kneepad-self-approve", f"kneepad {text}"[:200])
+                elif dyn:
+                    self.emit("kneepad-self-weaken", f"kneepad {w.text}: cannot tell which command this is"[:200])
+        elif pa.name not in _TEXT_COMMANDS and _SELF_APPROVE_RE.search(pa.argstr[:REGEX_INPUT_CAP]):
+            self.emit("kneepad-self-approve", f"through {pa.name}")
+
+    def _h_reader(self, pa: ParsedArgv) -> None:
+        """`cat ~/.aws/credentials`: reading a credential that is not this project's own."""
+        name, words = pa.name, pa.pos_words
+        if name in ("cp", "rsync", "scp") and len(words) > 1:
+            words = words[:-1]  # the last one is where it goes
+        if name == "tar" and not any(re.fullmatch(r"--create|-?[a-zA-Z]*c[a-zA-Z]*", t) for t in pa.tokens[:3]):
+            return
+        if name == "find" and not {"-exec", "-execdir", "-ok"} & set(pa.tokens):
+            return
+        if name == "dd":
+            words = [w for w in pa.words[1:] if w.text.startswith("if=")]
+        whole = name in ("rsync", "scp", "tar", "zip", "7z", "find", "rclone") or any(re.fullmatch(r"-[a-zA-Z]*[rRa][a-zA-Z]*|--recursive|--archive", t) for t in pa.tokens)
+        for w in words[:200]:
+            text, dyn = self._expand_word(w)
+            if name == "dd":
+                text = self._tilde(text[3:])
+            cands = [text]
+            if w.glob and "/." in (full := self._abs(self._tilde(text)).replace("\\", "/")):
+                cands = list(itertools.islice(glob.iglob(full), 100))
+            elif dyn:  # cat $(echo ~/.aws/credentials)
+                cands = [self._expand_word(x)[0] for sub in w.subs for c in parse(sub) for x in c.argv[1:]]
+            for t in cands:
+                why = envaware.credential_file(self, t, ENV_EXAMPLE_SUFFIXES) or (envaware.credential_dir(self, t) if whole else "") if t else ""
+                if why:
+                    self.emit("credential-read", f"{name} {why}"[:200])
+                    break
 
     def _emit_dsl(self, r: Rule, pa: ParsedArgv) -> None:
         detail = " ".join([pa.raw0] + pa.tokens)[:200]
@@ -1032,6 +1176,10 @@ class Analyzer:
                     self.emit("fs-rm-ancestor-of-cwd", ".* can match .. on some systems")
             for p in paths:
                 self._rm_one(p, recursive, cands)
+        self._copy_first(cands, recursive)
+
+    def _copy_first(self, cands: List[str], recursive: bool) -> None:
+        """Plan a safety copy of what would be deleted, or ask when there is too much of it."""
         seen: set = set()
         need: List[str] = []
         for p in cands:
@@ -1041,6 +1189,9 @@ class Analyzer:
             if not os.path.lexists(p) or self._ignorable(p) or self._git_recoverable(p):
                 continue
             need.append(p)
+            found = _backup_inside(p) if recursive else ""
+            if found:
+                self.emit("backup-in-blast-radius", f"{p} contains {found}"[:200])
         if need:
             b, _f, exceeded = estimate_size(need, self.cfg.snapshot_max_mb * 1024 * 1024, self.cfg.snapshot_max_files)
             if exceeded:
@@ -1404,6 +1555,10 @@ class Analyzer:
                     if prev_norm and cmd_name(prev_norm[0].text) in DOWNLOADERS:
                         self.emit("net-pipe-to-shell", f"{prev_norm[0].text} ... | {name}")
                         break
+                    if prev_norm and _is_decoder(prev_norm):
+                        self.emit("decoded-to-shell", f"{' '.join(w.text for w in prev_norm)[:60]} | {name}")
+                        if is_shell:
+                            self._walk_decoded(cmds, j)
                     if not cmds[j].pipe_in:
                         break
                     j -= 1
@@ -1414,6 +1569,16 @@ class Analyzer:
                         n, _m = strip_wrappers(c.argv)
                         if n and cmd_name(n[0].text) in DOWNLOADERS:
                             self.emit("net-pipe-to-shell", f"{name} <(...{n[0].text}...)")
+            if is_shell:  # `bash deploy.sh "$(... | base64 -d)"` passes data, `bash -c "$(... | base64 -d)"` runs it
+                code = [w for f, w in zip(pa.words, pa.words[1:]) if re.fullmatch(r"-[A-Za-z]*c", f.text)] + pa.pos_words[:1]
+            else:
+                code = pa.words[1:]
+            for w in code:
+                for sub in w.subs:
+                    if self._decodes(sub):
+                        self.emit("decoded-to-shell", f"{name} with decoded text")
+                        inner = parse(sub)
+                        self._walk_decoded(inner, len(inner) - 1)
             for w in pa.words[1:]:
                 for sub in w.subs:
                     for c in parse(sub):
@@ -1421,7 +1586,54 @@ class Analyzer:
                         if n and cmd_name(n[0].text) in DOWNLOADERS:
                             self.emit("net-pipe-to-shell", f"{name} with output of {n[0].text}")
 
+        if is_interp and not is_shell:
+            code = [w for f, w in zip(pa.words, pa.words[1:]) if f.text in ("-c", "-e", "--eval", "-r")]
+            if len(pa.words) > 1 and pa.words[1].text.startswith("<("):
+                code.append(pa.words[1])
+            for w in code:
+                for sub in w.subs:
+                    if self._decodes(sub):
+                        self.emit("decoded-to-shell", f"{name} with decoded code")
+                    if any(n in DOWNLOADERS for n in self._sub_names(sub)):
+                        self.emit("net-pipe-to-shell", f"{name} with downloaded code")
+
+    @staticmethod
+    def _decodes(sub: str) -> bool:
+        for c in parse(sub):
+            n, _m = strip_wrappers(c.argv)
+            if n and _is_decoder(n):
+                return True
+        return False
+
+    def _walk_decoded(self, cmds: List[Cmd], j: int) -> None:
+        """`echo BASE64 | base64 -d | sh`: the text is right there, so decode it and judge what would run."""
+        dec, _m = strip_wrappers(cmds[j].argv)
+        if j < 0 or not dec or cmd_name(dec[0].text) not in ("base64", "gbase64"):
+            return
+        here = [w.text for op, w in cmds[j].redirects if op == "<<<"] + cmds[j].heredocs
+        src, _m = strip_wrappers(cmds[j - 1].argv) if j > 0 else ([], {})
+        if here:
+            blob = here[-1][:MAX_SCRIPT_BYTES]
+        elif src and cmd_name(src[0].text) in ("echo", "printf"):
+            blob = "".join(w.text for w in src[1:] if not re.fullmatch(r"-[neE]+|%s(?:\\n)?", w.text))[:MAX_SCRIPT_BYTES]
+        else:
+            return
+        try:
+            text = base64.b64decode(re.sub(r"\s|\\n", "", blob) + "==", validate=False).decode("utf-8", errors="replace")
+        except (ValueError, binascii.Error):
+            return
+        self._decode_depth += 1
+        try:
+            if self._decode_depth <= 5:
+                self._walk(text, 1)
+        finally:
+            self._decode_depth -= 1
+
     # --------------------------------------------------------------- stdin
+    def _note_input(self, ap: str, data: bytes) -> None:
+        """An approval covers the script or SQL file as it was read here, not whatever is in it later."""
+        self.inputs[ap] = hashlib.sha256(data).hexdigest()
+
     def _read_text(self, path: str, limit: int = 2_000_000) -> Optional[str]:
         ap = self._abs(self._tilde(path))
         try:
@@ -1431,6 +1643,7 @@ class Analyzer:
                 data = fh.read(limit)
         except OSError:
             return None
+        self._note_input(ap, data)
         if b"\0" in data[:1024]:
             return None
         return data.decode("utf-8", errors="replace")
@@ -1456,7 +1669,10 @@ class Analyzer:
             if pn:
                 name = cmd_name(pn[0].text)
                 if name in ("echo", "printf"):
-                    texts.append(" ".join(w.text for w in pn[1:]))
+                    said = [w.text for w in pn[1:]]
+                    flags = list(itertools.takewhile(lambda t: name == "echo" and re.fullmatch(r"-[neE]+", t), said))
+                    text = " ".join(said[len(flags):])
+                    texts.append(_unescape(text) if name == "printf" or any("e" in f for f in flags) else text)
                 elif name == "cat":
                     for w in pn[1:]:
                         if not w.text.startswith("-"):
@@ -1491,6 +1707,8 @@ class Analyzer:
         ap = self._abs(self._tilde(path))
         if ap in self._downloaded:
             self.emit("net-pipe-to-shell", f"downloaded in this command, then executed: {path}")
+        if ap in self._decoded:
+            self.emit("decoded-to-shell", f"decoded in this command, then executed: {path}")
         try:
             if not os.path.isfile(ap) or os.path.getsize(ap) > MAX_SCRIPT_BYTES:
                 return
@@ -1498,6 +1716,7 @@ class Analyzer:
                 data = fh.read(MAX_SCRIPT_BYTES)
         except OSError:
             return
+        self._note_input(ap, data)
         if b"\0" in data[:1024]:
             return
         text = data.decode("utf-8", errors="replace")
@@ -1528,6 +1747,8 @@ class Analyzer:
         if not code and pa.pos:
             if self._abs(self._tilde(pa.pos[0])) in self._downloaded:
                 self.emit("net-pipe-to-shell", f"downloaded in this command, then executed: {pa.pos[0]}")
+            if self._abs(self._tilde(pa.pos[0])) in self._decoded:
+                self.emit("decoded-to-shell", f"decoded in this command, then executed: {pa.pos[0]}")
             script = self._read_text(pa.pos[0], MAX_SCRIPT_BYTES)
             if script is not None:
                 self._script_depth += 1
@@ -1540,14 +1761,38 @@ class Analyzer:
 
     def _scan_code_text(self, text: str) -> None:
         text = text[:sqlscan.MAX_TEXT]
+        if "kneepad" in text and _OWN_API_RE.search(text) and re.search(r"\b(?:import|from)\s+kneepad\b|['\"]kneepad", text):
+            self.emit("kneepad-self-approve", "code that calls Kneepad's own approval or policy functions")
+        elif "kneepad" in text and _SELF_APPROVE_RE.search(text) and _CODE_RUN_RE.search(text):
+            self.emit("kneepad-self-approve", "code that runs the approval command")
+        elif _CODE_WRITE_RE.search(text) and (_OWN_DIR_RE.search(text) or kneepad_home().replace("\\", "/") in re.sub(r"\\+", "/", text)):
+            self.emit("kneepad-self-weaken", "code that writes in Kneepad's own directory")
         for m in _STRING_LITERAL_RE.finditer(text):
             lit = next((g for g in m.groups() if g), "")
             if lit:
                 self._scan_sql_like(lit)
                 self._scan_redis_like(lit)
+                self._code_credential(lit, text)
+        if self._script_depth == 0 and _CODE_DECODE_RE.search(text) and _CODE_RUN_RE.search(text):
+            self.emit("decoded-to-shell", "code that decodes text and runs it")
         self._scan_mongo_like(text)
         if _CODE_RM_RE.search(text) or _CODE_RMTREE_RE.search(text):
             self.emit("fs-rm-catastrophic", "code deletes / or ~")
+        for m in _CODE_DELETE_RE.finditer(text):
+            if m.group(2):
+                self._rm_one(self.home, True, [])
+            elif m.group(1) and "\\" not in m.group(1).replace("\\\\", ""):  # an escape sequence is not a path we can judge
+                self._rm_one(m.group(1).replace("\\\\", "\\"), True, [])
+
+    def _code_credential(self, lit: str, text: str) -> None:
+        """``open(os.path.expanduser('~/.aws/credentials'))`` and ``Path.home() / '.aws/credentials'``."""
+        lit = re.sub(r"^\$\{?HOME\}?", "~", lit)
+        if len(lit) > 300 or "\n" in lit or not ("/" in lit or lit.startswith(".")):
+            return
+        path = lit if lit.startswith(("~", "/")) or ":" in lit[:3] else ("~/" + lit.lstrip("/") if _CODE_HOME_RE.search(text) else "")
+        why = envaware.credential_file(self, path, ENV_EXAMPLE_SUFFIXES) if path else ""
+        if why:
+            self.emit("credential-read", f"code that names {why}"[:200])
 
     def _scan_sql_like(self, text: str) -> None:
         for kind, snippet in sqlscan.scan_sql(text):
@@ -1582,6 +1827,7 @@ class Analyzer:
                 self.emit("sql-file-uninspectable", f)
             else:
                 texts.append(content)
+                self._db_texts.append(content)
         for f in unreadable:
             self.emit("sql-file-uninspectable", f)
         for t in texts:
@@ -1593,6 +1839,35 @@ class Analyzer:
                 self._scan_redis_like(t)
 
     # --------------------------------------------------------------- runners
+    def _h_terminal(self, pa: ParsedArgv, depth: int) -> None:
+        """Programs that run another command in a terminal of its own."""
+        name, toks, words = pa.name, pa.tokens, pa.words
+        if name == "script":
+            for i, t in enumerate(toks[:-1]):
+                if t == "--command" or re.fullmatch(r"-[a-zA-Z]*c", t):
+                    self._walk(toks[i + 1], depth + 1)
+                    return
+            if len(pa.pos_idx) > 1:  # BSD and macOS: script FILE COMMAND ARGS
+                self._analyze_words(words[pa.pos_idx[1]:], depth + 1)
+        elif name == "tmux":
+            for i, t in enumerate(toks):
+                if t in _TMUX_RUN:
+                    self._walk(" ".join(x for x in toks[i + 1:] if not x.startswith("-") and x not in ("Enter", "C-m")), depth + 1)
+                    return
+        elif name == "screen":
+            if "stuff" in toks:
+                self._walk(" ".join(toks[toks.index("stuff") + 1:]).replace("\\n", "\n"), depth + 1)
+            elif pa.pos_idx:
+                start = next((i for i in range(1, len(words)) if not words[i].text.startswith("-") and words[i - 1].text not in ("-S", "-t", "-T", "-h", "-e", "-c", "-s", "-p", "-dmS", "-DmS")), None)
+                if start is not None:
+                    self._analyze_words(words[start:], depth + 1)
+        elif name == "socat":
+            for m in re.finditer(r"(?i)\b(?:EXEC|SYSTEM|SHELL):[\"']?([^,\"'\n]{1,2000})", " ".join(toks)[:REGEX_INPUT_CAP]):
+                self._walk(m.group(1), depth + 1)
+        else:
+            for m in re.finditer(r"\bspawn\s+(?:-\S+\s+)*([^;\n]{1,2000})", " ".join(toks)[:REGEX_INPUT_CAP]):
+                self._walk(m.group(1), depth + 1)
+
     def _h_runners(self, pa: ParsedArgv, depth: int) -> None:
         name = pa.name
         words = pa.words
@@ -1601,6 +1876,8 @@ class Analyzer:
                 if w.text == pa.pos[0]:
                     self._analyze_words(words[i + 1:], depth + 1)
                     break
+        elif name == "uv" and pa.pos[:2] == ["tool", "run"] and len(pa.pos_idx) > 2:
+            self._analyze_words(words[pa.pos_idx[2]:], depth + 1)
         elif name == "ssh" and len(pa.pos_idx) >= 1:
             rest = words[pa.pos_idx[0] + 1:]
             if rest:
@@ -1627,6 +1904,38 @@ class Analyzer:
                 if t in ("-c", "--command") and i + 1 < len(toks):
                     self._walk(toks[i + 1], depth + 1)
                     break
+
+
+_BACKUP_FILE = re.compile(r"(?i)(?:\.(?:bak|dump|pgdump|backup|rdb|bson)|(?:backup|dump|snapshot)[^/\\]*\.(?:sql|tar|tgz|zip|gz|zst|xz|7z|db|sqlite3?)|\.sql\.(?:gz|zst|xz|bz2))$")
+_BACKUP_DIR = re.compile(r"(?i)^(?:db[-_]?)?(?:backups?|dumps?)$")
+
+
+def _backup_inside(root: str, budget: int = 3000) -> str:
+    """The name of a backup under ``root`` when other data is there too, or an empty string. Looks at a bounded number of entries."""
+    if not os.path.isdir(root) or os.path.islink(root) or _BACKUP_DIR.match(os.path.basename(root)):
+        return ""  # deleting a backup folder by its own name is a choice, not an accident
+    stack, found, other = [root], "", False
+    while stack and budget > 0:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    budget -= 1
+                    if budget <= 0:
+                        break
+                    if e.is_dir(follow_symlinks=False):
+                        if _BACKUP_DIR.match(e.name) and os.listdir(e.path):
+                            found = found or os.path.relpath(e.path, root)
+                        elif e.name not in (".git", "node_modules"):
+                            stack.append(e.path)
+                    elif _BACKUP_FILE.search(e.name):
+                        found = found or os.path.relpath(e.path, root)
+                    else:
+                        other = True
+        except OSError:
+            continue
+        if found and other:
+            return found
+    return ""
 
 
 def _collect_strings(obj: object, path: str, out: List[Tuple[str, str]], budget: List[int]) -> None:

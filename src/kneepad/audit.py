@@ -100,6 +100,7 @@ class AuditLog:
         self.path = os.path.join(self.home, "audit.jsonl")
         self.key_path = os.path.join(self.home, "key")
         self.anchor_path = os.path.join(self.home, "anchors.txt")
+        self.base_path = os.path.join(self.home, "audit.base.json")
 
     # ---- key -----------------------------------------------------------
     def ensure_key(self) -> bytes:
@@ -309,6 +310,11 @@ class AuditLog:
                 pass
             for lineno, raw in enumerate(fh, 1):
                 raw = raw.rstrip(b"\n")
+                if lineno == 1:
+                    base = self._matching_base(raw, key)
+                    if base is not None:  # older entries were removed by `kneepad audit prune`, which signed where the log now starts
+                        expected_seq, expected_prev = base["seq"] + 1, base["hash"]
+                        res.warnings.append(f"entries up to {base['seq']} were pruned at {base['pruned_at']}")
                 if not raw:
                     return self._fail(res, f"line {lineno}: blank line inside the log")
                 try:
@@ -362,6 +368,90 @@ class AuditLog:
         res.ok = False
         res.error = msg
         return res
+
+    # ---- retention -----------------------------------------------------
+    def _base_mac(self, key: bytes, base: Dict[str, Any]) -> str:
+        return hmac.new(key, ("audit-base\n" + canonical(base)).encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _matching_base(self, first_line: bytes, key: Optional[bytes]) -> Optional[Dict[str, Any]]:
+        """The signed record of an earlier prune, when it fits a log whose first entry is ``first_line``."""
+        try:
+            first = json.loads(first_line)
+            if first["seq"] == 1 or key is None:
+                return None
+        except (ValueError, KeyError, TypeError):
+            return None
+        for path in (self.base_path, self.base_path + ".new"):  # .new: a prune was interrupted between its two steps
+            try:
+                with open(path, encoding="ascii") as fh:
+                    base = json.loads(fh.read(10_000))
+                mac = base.pop("hmac")
+                if hmac.compare_digest(str(mac), self._base_mac(key, base)) and first["prev"] == base["hash"] and first["seq"] == base["seq"] + 1:
+                    return base
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                continue
+        return None
+
+    def prune(self, keep_from_ts: str, archive: str = "") -> int:
+        """Remove entries older than ``keep_from_ts``, keeping the chain verifiable. Returns how many went.
+
+        The newest entry always stays. A signed base record says where the log now starts, so a shortened log still verifies
+        while one shortened by hand does not."""
+        res = self.verify()
+        if not res.ok:
+            raise OSError(f"the log does not verify, so nothing was removed: {res.error}")
+        key = self.ensure_key()
+        fd = os.open(self.path, os.O_RDWR | _BIN)
+        try:
+            _lock(fd)
+            try:
+                if not self._is_live(fd):
+                    raise OSError("the log was replaced while waiting for it; try again")
+                os.lseek(fd, 0, os.SEEK_SET)  # through the locked descriptor: on Windows nobody else may read the locked bytes, not even this process
+                with os.fdopen(os.dup(fd), "rb") as fh:
+                    lines = fh.readlines()
+                cut = 0
+                while cut < len(lines) - 1 and json.loads(lines[cut])["ts"] < keep_from_ts:
+                    cut += 1
+                if cut == 0:
+                    return 0
+                if archive:
+                    with open(archive, "ab") as out:
+                        out.writelines(lines[:cut])
+                        out.flush()
+                        os.fsync(out.fileno())
+                last = json.loads(lines[cut - 1])
+                base = {"seq": last["seq"], "hash": last["hash"], "pruned_at": now_iso()}
+                with open(self.base_path + ".new", "w", encoding="ascii") as out:
+                    out.write(canonical({**base, "hmac": self._base_mac(key, base)}))
+                    out.flush()
+                    os.fsync(out.fileno())
+                kept = b"".join(lines[cut:])
+                if _COPY_ROTATION:  # Windows cannot replace an open file: keep a copy, then rewrite in place
+                    saved = self.path + ".before-prune"
+                    with open(saved, "wb") as out:
+                        out.writelines(lines)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    view = memoryview(kept)
+                    while view:
+                        view = view[os.write(fd, view):]
+                    os.ftruncate(fd, len(kept))
+                    os.fsync(fd)
+                    os.unlink(saved)
+                else:
+                    tmp = f"{self.path}.{secrets.token_hex(4)}"
+                    out_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(out_fd, "wb") as out:
+                        out.write(kept)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    os.replace(tmp, self.path)
+                os.replace(self.base_path + ".new", self.base_path)
+                return cut
+            finally:
+                _unlock(fd)
+        finally:
+            os.close(fd)
 
     # ---- anchors -------------------------------------------------------
     def anchor(self) -> Optional[str]:

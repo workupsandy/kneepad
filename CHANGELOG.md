@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.3.12
+Kneepad becomes a control plane: the same checks, plus a way for a team to set them, approve past them and account for them. Existing configs, hooks, logs and
+snapshots keep working. Guide and limits: `docs/CONTROL_PLANE.md`. Scores: `docs/BENCHMARK.md`.
+
+**What you may notice after upgrading.** Four things now ask that were allowed before: reading credential files outside the project, changing something in
+production, MCP tools whose name says they destroy something, and text decoded straight into a shell. To go back, use `production = "off"`, `[mcp] allow`, or
+`disable_rules` with the rule id shown in the message. On every command in the 0.3.11 tests and 14,000 generated ones, on Linux, macOS and Windows path
+rules, no decision became weaker, and the only commands that became stricter read a credential file.
+
+- New: signed team policies (`kneepad policy`). Ed25519 signatures, one or several signers, key rotation. Local settings and `KNEEPAD_MODE` can only tighten a
+  policy, and `mandatory` rules hold regardless. Changed, unsigned, replayed and unknown-field bundles are refused; the last valid version stays in force.
+  `policy rollback` re-signs earlier contents as a new version. `--system` keeps the policy where an ordinary user cannot change it.
+- New: approvals (`kneepad approve ID`). Bound to the exact action, the contents of the scripts and SQL files it reads, directory, machine, user, git remote,
+  production target, policy version and rules; single use and 15 minutes by default. Agents that cannot ask (Codex, Cursor, Gemini, Copilot, Cline) and CI jobs now
+  have a way forward instead of a dead end. Optional signed approvals from named approvers, and an outgoing webhook (JSON or Slack format).
+- New: `kneepad break-glass`, limited in time, project and user, with a reason, on the record. It never lets a `no_override` rule through.
+- New: production awareness (`env-production-change`) from kube context, AWS profile, gcloud project, Azure subscription, Terraform workspace, database URL or
+  host, and app environment, including one chosen earlier in the same command (`kubectx prod && ...`). Reads of production pass.
+- New: `credential-read` asks before a command reads cloud, SSH, registry or CLI credentials, or another project's `.env`: directly, by glob, through a link, as a
+  whole folder in an archive, or from inline Python, Node and Ruby.
+- New: MCP tools are judged by verb, HTTP method, GraphQL mutation and CLI text in their arguments, with `[mcp]` allow, ask, deny and unknown settings.
+- New: `kneepad mcp run` and `kneepad mcp wrap`, a gateway in front of any stdio MCP server, for clients without hooks. It refuses messages that two parsers could
+  read differently, and does not send a call it could not check.
+- New: audit entries record user, device, repository, normalised command, policy version, impact and approval. `kneepad audit export / verify-export / prune / ship`
+  and `kneepad incident search / report`. Older logs still verify.
+- New: `kneepad rollback` undoes the last action that has a safety copy. Each stopped action is described as reversible, costly or irreversible, and deleting a
+  folder that holds data together with its backups asks (`backup-in-blast-radius`).
+- New: 11 policy packs with 45 rules, off by default.
+- New: `kneepad bench`, 93 cases from public incidents, bypasses and everyday commands, which can also score another hook. 0.3.11 stops 7 of 10 incident cases and
+  26 of 53 bypasses; 0.3.12 stops 10 and 48. Both leave all 30 everyday commands alone. The five misses are documented.
+- New: `kneepad evidence` for SOC 2, ISO 27001 and NIST AI RMF reviews. It is evidence, not a certification.
+- Fix (fail-open): `echo ... | base64 -d | sh` and `eval "$(... | base64 -d)"` were allowed. What they decode to is now judged like any other command, and what cannot
+  be decoded asks.
+- Fix (fail-open): commands run through `script`, `tmux`, `screen`, `socat` and `expect`, `uvx`, `pipx run` and `uv tool run` were not analysed, and neither were
+  escapes in `printf '\x72\x6d ...' | sh`.
+- Fix (fail-open): recursive deletes of home in inline Python, Node and Ruby (`shutil.rmtree(Path.home())`, `fs.rmSync(os.homedir(), ...)`) were allowed.
+- Fix (fail-open): an MCP tool such as `volume_delete` or `delete_repository` was allowed when its arguments held no SQL, command or path.
+- Fix: more secrets are removed from logs and messages: Stripe, npm, Hugging Face and JWT tokens, private keys, `mysql -p`, `curl -u`, basic auth, and the value of
+  any secret-named environment variable.
+- Fix: text shown in the terminal has control and direction-changing characters escaped, so a command cannot disguise itself.
+- Fix: `kneepad log` shows approvals, policy changes and who allowed what.
+
 ## 0.3.11
 Break-it review fixes, each runtime-confirmed before the fix and pinned in `tests/test_break_fixes_20261226.py`.
 - Fix (fail-open): symlinked parents bypassed classification. `rm -rf link/*` where `link -> $HOME`,

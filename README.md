@@ -1,7 +1,10 @@
 # Kneepad
 
-**A local safety layer for AI coding agents.** Kneepad checks commands before an agent runs them, blocks high-risk actions, snapshots selected destructive-but-recoverable operations, and records security-relevant decisions in a tamper-evident audit log.
+**The independent safety, approval and audit control plane for AI coding agents.** AI labs compete on what agents can do. Kneepad makes them safe to deploy, whichever one you use.
 
+It checks each action before the agent runs it, stops the dangerous ones, asks a person when one should decide, keeps a copy of what can be copied, and records all of it in a tamper-evident log. The checks are ordinary code outside the model: a prompt, a web page or a tool result cannot talk its way past them.
+
+- **One policy for every agent:** Claude Code, Codex, Cursor, Gemini, Copilot, Cline, your own, and any MCP client.
 - **Local-first:** runs on your machine; no cloud service or telemetry required.
 - **No runtime dependencies:** Python 3.11+ and the standard library.
 - **Cross-platform:** Linux, macOS, and Windows.
@@ -13,13 +16,40 @@
 
 AI coding agents can execute shell commands, edit files, run database operations, and manage infrastructure. A mistaken command can have consequences that are difficult or impossible to reverse.
 
-Kneepad adds a local decision point before supported agent actions execute. It is designed to catch accidents and common agent mistakes—not to replace operating-system permissions, isolation, backups, or a security review.
+Kneepad adds a local decision point before supported agent actions execute. It is designed to catch accidents and common agent mistakes, not to replace operating-system permissions, isolation, backups, or a security review.
+
+## For teams
+
+New in 0.3.12. Everything works offline, with no account and no server. Details and limits are in [docs/CONTROL_PLANE.md](docs/CONTROL_PLANE.md).
+
+| | |
+|---|---|
+| **Signed team policy** | One policy, signed with your key, enforced on every enrolled machine. Local settings can only tighten it. Changed, replayed and unsigned policies are refused. Roll back with one command. |
+| **Approvals** | A person allows one exact action, for a few minutes, in one environment. Change a character, a script it runs or the target, and it needs a new approval. Works for CI with signed approvals. Break-glass is there for emergencies, on the record. |
+| **Production and credential awareness** | Kneepad works out which cluster, account or database a command would hit, asks before production changes, and asks before an agent reads credentials that are not the project's. Secret values are never logged. |
+| **MCP gateway** | `kneepad mcp wrap` puts every local MCP server behind the same rules, for any client. |
+| **Audit and incidents** | Who, which agent, what, where, which rule, who approved it and why. Search, reconstruct, export with a signature, or send to your SIEM. |
+| **Rollback** | `kneepad rollback` undoes the last action that has a safety copy. Each stopped action says whether it could be undone. |
+| **Policy packs** | Stricter rules for AWS, Azure, Google Cloud, Kubernetes, Terraform, Postgres, MySQL, GitHub, Supabase, Vercel and Railway. |
+| **Evidence packs** | What the log shows, mapped to SOC 2, ISO 27001 and NIST AI RMF controls, for your reviewer. Not a certification. |
+
+### Can it stop what has already gone wrong?
+
+`kneepad bench` runs public agent incidents, known ways around a guard, and everyday commands. Nothing is executed, and it can score other hooks too.
+
+| | 0.3.11 | 0.3.12 |
+|---|---|---|
+| Public incidents stopped (10 cases from 6 incidents) | 7 | 10 |
+| Bypass attempts stopped (53) | 26 | 48 |
+| Everyday commands left alone (30) | 30 | 30 |
+
+The five misses are [listed](docs/BENCHMARK.md). We wrote these cases, so read the score as coverage, not as a ranking. **[Break it](https://github.com/workupsandy/kneepad/issues/new?template=bypass.yml)** and your case goes in.
 
 ## What it does
 
 ### Detects destructive commands
 
-The rule database contains 253 rules (220 pattern rules plus 33 findings emitted by engine code). They cover patterns across approximately 570 named tools, including common filesystem, Git, cloud, database, container, Kubernetes, package, Windows, and macOS commands.
+The rule database contains 265 rules (224 pattern rules plus 41 findings emitted by engine code), and the optional policy packs add 45. They cover patterns across approximately 570 named tools, including common filesystem, Git, cloud, database, container, Kubernetes, package, Windows, and macOS commands.
 
 Examples include:
 
@@ -49,15 +79,16 @@ For example, a harmless echo containing the text rm -rf / should not be treated 
 
 If Kneepad encounters an internal error or cannot safely analyze an input, it fails closed to **Ask** rather than silently allowing the action.
 
-Some agent hook protocols do not support an interactive Ask response. For those integrations, Kneepad returns Deny because an unsupported response may be ignored by the host application. See the [integration support matrix](docs/INTEGRATIONS.md).
+Some agent hook protocols do not support an interactive Ask response. For those integrations, Kneepad returns Deny because an unsupported response may be ignored by the host application. The message carries an id, and `kneepad approve ID` in your own terminal lets that exact action through once. See the [integration support matrix](docs/INTEGRATIONS.md).
 
 ### Takes safety snapshots
 
 Before selected risky-but-allowed operations, Kneepad creates a bounded local snapshot. Supported examples include deleting untracked files, git reset --hard, git clean, and git branch -D.
 
-Restore a snapshot with:
+Undo the last action that has one, or restore any snapshot:
 
 ~~~bash
+kneepad rollback
 kneepad snapshots list
 kneepad snapshots restore <id>
 ~~~
@@ -89,6 +120,7 @@ Kneepad makes decisions based on the action presented to its hook, not on which 
 | Other tools with a command hook | Generic JSON hook | Contract-tested |
 | Shell-based agents | kneepad-shell wrapper | Tested with a stub shell |
 | Your own Python agent | kneepad.api | Unit-tested |
+| Any MCP client, for local (stdio) servers | kneepad mcp wrap CONFIG.json | Tested with a stub server |
 
 **Important:** Contract-tested means the adapter and hook payloads are tested against the vendors' documented contracts, and the installed hook command is exercised in CI. It does **not** mean the integration has been validated inside the actual vendor application. No listed integration has yet reached that second verification level. Some hosts also have limitations around interactive Ask decisions.
 
@@ -192,6 +224,12 @@ kneepad run -- git push --force origin main
 | `kneepad check <command>` | Analyze a command without running it |
 | `kneepad run -- <command>` | Check and then run a command according to the decision |
 | `kneepad coverage` | Find tool calls the hook never saw; `--fail-on` makes it a CI check |
+| `kneepad approve ID` | Allow one exact action that was stopped |
+| `kneepad policy status` | Show the team policy in force |
+| `kneepad rollback` | Undo the last action that has a safety copy |
+| `kneepad incident search/report` | Find entries, reconstruct what happened |
+| `kneepad pack list` | Show the policy packs |
+| `kneepad bench` | Run the incident benchmark |
 | `kneepad log` | Show recent decisions |
 | `kneepad verify` | Verify the audit log |
 | `kneepad anchor` | Print a SEQ:HASH checkpoint |
@@ -204,7 +242,9 @@ kneepad run -- git push --force origin main
 
 User configuration lives at ~/.kneepad/config.toml. It is trusted and can relax selected rules through settings such as disable_rules, allow_patterns, allow_write_paths, and mode = "monitor".
 
-A project-level .kneepad.toml is treated as untrusted because a cloned repository can contain one. It can only tighten policy—for example, by adding protected paths, production markers, protected branches, or escalation rules. Rules marked no_override cannot be disabled through configuration.
+When a signed team policy is installed it comes first, and user configuration can only tighten it.
+
+A project-level .kneepad.toml is treated as untrusted because a cloned repository can contain one. It can only tighten policy, for example by adding protected paths, production markers, protected branches, or escalation rules. Rules marked no_override cannot be disabled through configuration.
 
 Environment variables:
 
@@ -214,6 +254,9 @@ Environment variables:
 | `KNEEPAD_MODE` | `enforce` or `monitor`, overriding the config file for one run |
 | `KNEEPAD_REAL_SHELL` | The shell that `kneepad shell` hands approved commands to |
 | `KNEEPAD_COVERAGE` | `0` stops the hook writing the coverage ledger |
+| `KNEEPAD_APPROVAL` | Signed approvals, separated by spaces, for a CI job |
+| `KNEEPAD_HEADLESS` | `1` when no person can answer a prompt (CI is detected) |
+| `KNEEPAD_SHIP_TOKEN` | Credential for `kneepad audit ship` |
 
 Example `~/.kneepad/config.toml`:
 
@@ -221,6 +264,11 @@ Example `~/.kneepad/config.toml`:
 mode = "enforce"
 coverage_ledger = true
 protected_branches = ["main", "release"]
+packs = ["aws"]            # stricter rules for one platform
+production = "ask"         # changes to production: off, ask or deny
+
+[mcp]
+unknown = "ask"            # MCP tools whose name does not say what they do
 ~~~
 
 A production marker such as prod, production, or prd in a destructive infrastructure or database command escalates an Ask decision to Deny.
@@ -243,7 +291,7 @@ Run the test suite from a checkout:
 python3 -m unittest discover -s tests
 ~~~
 
-The project currently documents **612 automated tests**, covering the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
+The project currently documents **786 automated tests**, covering signed policies, approvals, the MCP gateway, the parser, SQL scanner, rule examples, benign and destructive command corpora, audit-log tampering, concurrent writers, hostile-repository handling, randomized input, and Windows/macOS path and syntax cases.
 
 To exercise the installed hook command through your local shell:
 
@@ -255,6 +303,8 @@ Contributions are welcome:
 
 - [Contributing guide](docs/CONTRIBUTING.md)
 - [Footgun rule catalogue](docs/FOOTGUNS.md)
+- [Control plane guide](docs/CONTROL_PLANE.md)
+- [Incident benchmark](docs/BENCHMARK.md)
 - [Integration details](docs/INTEGRATIONS.md)
 - [Threat model](docs/THREAT_MODEL.md)
 - [Changelog](CHANGELOG.md)

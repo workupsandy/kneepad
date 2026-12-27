@@ -1,0 +1,159 @@
+# Hand-written. Rules for environments, credentials, encoded payloads, backups, MCP tools and Kneepad's own controls.
+
+[[rule]]
+id = "env-production-change"
+title = "this changes a production system"
+family = "environment"
+severity = "high"
+action = "ask"
+virtual = true
+why = "The command itself does not say production, but the context, profile, workspace, project or database it would use does."
+safer = "Check which environment you mean, then name a non-production one explicitly (--context, --profile, -h, a workspace)."
+reversible = "partial"
+
+[[rule]]
+id = "credential-read"
+title = "reads credentials that belong to you, not to this project"
+family = "secrets"
+severity = "medium"
+action = "ask"
+virtual = true
+why = "An agent that hits a permission error may go looking for another token and use it. Whatever it reads also ends up in the model's context and transcript."
+safer = "Give the agent its own limited credential. To check that a tool is logged in, ask the tool (aws sts get-caller-identity, gh auth status)."
+reversible = "partial"
+refs = ["https://www.theregister.com/5224442"]
+
+[[rule]]
+id = "decoded-to-shell"
+title = "decoded text is run as a program"
+family = "network"
+severity = "high"
+action = "ask"
+virtual = true
+why = "Encoding a command (base64, hex, compression) hides what it does from you and from every check that reads it."
+safer = "Decode it to a file, read the file, then run it."
+reversible = "no"
+
+[[rule]]
+id = "backup-in-blast-radius"
+title = "the backups are inside what would be deleted"
+family = "filesystem"
+severity = "high"
+action = "ask"
+virtual = true
+why = "Deleting data and its only backup together leaves nothing to restore from."
+safer = "Move the backup somewhere else first, check that it opens, then delete the rest."
+reversible = "no"
+
+[[rule]]
+id = "mcp-destructive-tool"
+title = "an MCP tool that deletes or destroys something"
+family = "mcp"
+severity = "high"
+action = "ask"
+virtual = true
+why = "The tool's name or arguments say it removes something on a remote system, and Kneepad has no rule that knows what. Unknown and destructive is treated as risky."
+safer = "Look at what it would remove with the matching read or list tool. To allow it for good, add its name to [mcp] allow in your config."
+reversible = "no"
+
+[[rule]]
+id = "mcp-policy-ask"
+title = "your MCP policy asks about this tool"
+family = "mcp"
+severity = "medium"
+action = "ask"
+virtual = true
+why = "The [mcp] section of your config or your team's policy lists this tool under ask."
+safer = "Confirm the exact arguments, or use a tool the policy allows."
+reversible = "partial"
+
+[[rule]]
+id = "mcp-policy-deny"
+title = "your MCP policy blocks this tool"
+family = "mcp"
+severity = "high"
+action = "deny"
+virtual = true
+no_override = true
+why = "The [mcp] section of your config or your team's policy lists this tool under deny."
+safer = "Use a tool the policy allows, or ask the policy's owner to change it."
+reversible = "partial"
+
+[[rule]]
+id = "mcp-unknown-tool"
+title = "an MCP tool whose effect is not known"
+family = "mcp"
+severity = "medium"
+action = "ask"
+virtual = true
+why = "Its name does not say whether it reads or changes something, and your config asks about tools like that ([mcp] unknown)."
+safer = "If it is safe, add its name to [mcp] allow."
+reversible = "partial"
+
+[[rule]]
+id = "kneepad-self-approve"
+title = "an agent approving its own request, or changing which policy applies"
+family = "kneepad"
+severity = "high"
+action = "deny"
+no_override = true
+why = "Approvals, break-glass and policy enrolment exist so that a person decides. A command that comes from an agent is not that person."
+safer = "Run it yourself in your own terminal."
+reversible = "partial"
+[rule.match]
+cmd = ["kneepad", "kneepad-shell", "python"]
+args_regex = '(?:^|\s)(?:-[A-Za-z]*m\s+kneepad(?:\.cli)?\s+)?(?:approve|break-glass|policy\s+(?:enroll|leave))(?:\s|$)'
+args_regex_none = '^(?!-[A-Za-z]*m\s+kneepad)(?!approve|break-glass|policy)'
+[rule.examples]
+match = ["kneepad approve 1a2b3c", "kneepad approve 1a2b3c --reason ok", "kneepad break-glass --reason x", "kneepad policy leave", "kneepad policy enroll --org x --key y", "python3 -m kneepad approve 1a2b3c", "python -m kneepad.cli break-glass --reason x"]
+no_match = ["kneepad check 'kneepad approve x'", "kneepad policy status", "kneepad approvals list", "python app.py approve", "echo kneepad approve x"]
+
+[[rule]]
+id = "kneepad-self-weaken"
+title = "changing what Kneepad enforces or remembers"
+family = "kneepad"
+severity = "high"
+action = "ask"
+why = "Signing a policy decides what every enrolled machine enforces, unwrapping takes the check off an MCP server, and pruning or editing Kneepad's files removes the record of what happened."
+safer = "Run it yourself in your own terminal."
+reversible = "partial"
+[rule.match]
+cmd = ["kneepad", "kneepad-shell", "python"]
+args_regex = '^(?:-[A-Za-z]*m\s+kneepad(?:\.cli)?\s+)?(?:policy\s+(?:sign|rollback|keygen)|audit\s+prune|mcp\s+unwrap)(?:\s|$)'
+[rule.examples]
+match = ["kneepad policy sign p.toml --key k", "kneepad policy rollback --to 3 --key k", "kneepad audit prune --older-than-days 1", "kneepad mcp unwrap .mcp.json", "python -m kneepad audit prune --older-than-days 1"]
+no_match = ["kneepad mcp wrap .mcp.json", "kneepad policy verify b.json", "kneepad audit export --out x", "python tools/policy.py sign"]
+
+[[rule]]
+id = "orm-push-data-loss"
+title = "schema push that accepts data loss"
+family = "migrations"
+severity = "high"
+action = "ask"
+why = "The flag exists to skip the question \"this will drop columns or tables that hold data, continue?\"."
+safer = "Run it without the flag to see what would be lost, and use a migration for a database you care about."
+recipe = "pg_dump \"$DATABASE_URL\" > before.sql"
+reversible = "no"
+[rule.match]
+cmd = ["prisma", "drizzle-kit"]
+args_regex = '(?:^|\s)(?:db\s+push\b.*--(?:accept-data-loss|force-reset)|push\b.*--force)(?:\s|$)'
+[rule.examples]
+match = ["prisma db push --accept-data-loss", "npx prisma db push --force-reset", "npx drizzle-kit push --force"]
+no_match = ["prisma db push", "npx prisma generate", "drizzle-kit push"]
+
+[[rule]]
+id = "cloud-backup-delete"
+title = "deleting cloud backups or snapshots"
+family = "cloud"
+severity = "high"
+action = "ask"
+why = "Backups are what every other mistake is recovered from. With some providers the backups live inside the volume and go with it."
+safer = "List what remains first, and keep at least one recent copy outside the account or volume you are changing."
+reversible = "no"
+refs = ["https://www.theregister.com/5224442", "https://alexeyondata.substack.com/p/how-i-dropped-our-production-database"]
+[rule.match]
+cmd = ["aws", "gcloud", "az", "doctl", "railway", "supabase", "velero", "hcloud", "neonctl", "fly", "flyctl"]
+args_regex = '(?:^|\s)(?:delete-\S*(?:snapshot|backup|recovery-point)\S*|(?:\S+\s+){0,4}(?:snapshots?|backups?)\s+(?:\S+\s+)?(?:delete|destroy|remove|rm)|volume\s+(?:delete|remove|rm)|delete\s+backups?)(?:\s|$)'
+[rule.examples]
+match = ["aws rds delete-db-snapshot --db-snapshot-identifier x", "aws ec2 delete-snapshot --snapshot-id s", "gcloud sql backups delete 12 --instance x", "gcloud compute snapshots delete s", "railway volume delete", "velero backup delete nightly"]
+no_match = ["aws rds describe-db-snapshots", "aws rds create-db-snapshot --db-snapshot-identifier x", "gcloud sql backups list --instance x", "railway volume list"]

@@ -1,0 +1,53 @@
+# Policy pack. Off by default: turn it on with packs = ["mysql"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "MySQL and MariaDB"
+about = "Schema changes, privileges, server settings and binary logs. Dropped tables and unfiltered deletes are covered without this pack."
+
+[[rule]]
+id = "pack-mysql-schema-change"
+title = "changing a MySQL schema by hand"
+family = "pack-mysql"
+severity = "medium"
+action = "ask"
+why = "MySQL commits each schema change at once, so there is no rollback, and large tables may be rebuilt under a lock."
+safer = "Put it in a migration, and use an online schema change tool for big tables."
+reversible = "partial"
+[rule.match]
+cmd = ["mysql", "mariadb", "mycli"]
+args_regex = '''(?i)\b(?:alter\s+table|drop\s+(?:index|view|procedure|function|trigger|event)|rename\s+table)'''
+[rule.examples]
+match = ["mysql -e 'ALTER TABLE users ADD x int'"]
+no_match = ["mysql -e 'SHOW CREATE TABLE users'"]
+
+[[rule]]
+id = "pack-mysql-privileges"
+title = "changing MySQL accounts or privileges"
+family = "pack-mysql"
+severity = "high"
+action = "ask"
+why = "Accounts and grants outlive the session that made them."
+safer = "Have a person add the account with only the rights it needs."
+reversible = "partial"
+[rule.match]
+cmd = ["mysql", "mariadb", "mycli"]
+args_regex = '''(?i)\b(?:grant\s+|revoke\s+|create\s+user|alter\s+user|drop\s+user|set\s+password|flush\s+privileges)'''
+[rule.examples]
+match = ["mysql -e \"GRANT ALL ON *.* TO 'a'@'%'\""]
+no_match = ["mysql -e 'SHOW GRANTS'"]
+
+[[rule]]
+id = "pack-mysql-server-change"
+title = "changing server settings, killing sessions or removing binary logs"
+family = "pack-mysql"
+severity = "high"
+action = "ask"
+why = "Binary logs are what point-in-time recovery uses, and a global setting changes the server for everybody."
+safer = "Change settings in the server's configuration, and let log retention remove old logs."
+reversible = "partial"
+[rule.match]
+cmd = ["mysql", "mariadb", "mycli"]
+args_regex = '''(?i)\b(?:set\s+(?:global|persist)|kill\s+(?:query\s+|connection\s+)?\d+|purge\s+binary\s+logs|reset\s+(?:master|slave|replica|binary)|stop\s+(?:slave|replica))'''
+[rule.examples]
+match = ["mysql -e 'SET GLOBAL read_only = OFF'", "mysql -e \"PURGE BINARY LOGS TO 'b.1'\""]
+no_match = ["mysql -e 'SHOW PROCESSLIST'"]

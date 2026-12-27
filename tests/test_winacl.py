@@ -55,6 +55,17 @@ class Parser(unittest.TestCase):
     def test_guest_account_is_still_exposure(self):
         self.assertEqual(winacl.exposed_principals(f"D:P(A;;FA;;;{ME})(A;;FR;;;LG)", ME), ["BUILTIN\\Guests"])
 
+    def test_who_can_change_a_shared_folder(self):
+        locked = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+        self.assertEqual(winacl.writers(locked), [])
+        self.assertEqual(winacl.writers(locked + "(A;CI;0x116;;;BU)"), ["S-1-5-32-545"])  # what %ProgramData% gives by default
+        self.assertEqual(winacl.writers(locked + f"(A;;FA;;;{ME})(D;;FA;;;WD)"), [ME])
+
+    def test_a_shared_folder_that_could_not_be_locked_is_not_used(self):
+        for reply in ((1, ""), (0, "")):
+            with mock.patch.object(winacl, "_run", return_value=reply), mock.patch.object(winacl, "read_sddl", return_value=None):
+                self.assertFalse(winacl.lock_down("x"))
+
     def test_garbage_gives_no_entries(self):
         self.assertEqual(winacl.parse_dacl("not sddl"), [])
 
@@ -217,6 +228,18 @@ class RealWindowsAcl(unittest.TestCase):
         d = os.path.join(self.root, "state")
         util.ensure_private_dir(d)
         self.assertEqual(winacl.check(d).status, "private", winacl.check(d).detail)
+
+    def test_a_system_policy_folder_can_be_read_but_not_changed(self):
+        d = os.path.join(self.root, "shared", "policy")
+        os.makedirs(d)
+        with open(os.path.join(d, "planted.json"), "w") as fh:
+            fh.write("{}")
+        subprocess.run(["icacls", os.path.join(d, "planted.json"), "/grant", "*S-1-5-32-545:F"], capture_output=True)
+        root = os.path.dirname(d)
+        self.assertTrue(winacl.lock_down(root), self.why(root))
+        for p in (root, d, os.path.join(d, "planted.json")):
+            self.assertEqual(winacl.writers(winacl.read_sddl(p)), [], self.why(p))
+            self.assertIn("S-1-5-32-545", [a[3] for a in winacl.parse_dacl(winacl.read_sddl(p))], self.why(p))
 
     def test_exposure_is_detected_then_removed(self):
         d = os.path.join(self.root, "open")

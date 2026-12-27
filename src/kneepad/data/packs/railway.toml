@@ -1,0 +1,69 @@
+# Policy pack. Off by default: turn it on with packs = ["railway"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Railway"
+about = "Deployments, variables and database shells. Deletes and volumes are covered without this pack."
+
+[[rule]]
+id = "pack-railway-deploy"
+title = "deploying or restarting a Railway service"
+family = "pack-railway"
+severity = "medium"
+action = "ask"
+why = "It goes to whichever environment is linked, which is production unless you changed it."
+safer = "Check railway status first and name the environment (-e staging)."
+reversible = "partial"
+[rule.match]
+cmd = ["railway"]
+args_regex = '''^(?:up|redeploy|restart|deploy)(?:\s|$)'''
+[rule.examples]
+match = ["railway up", "railway redeploy"]
+no_match = ["railway status", "railway logs"]
+
+[[rule]]
+id = "pack-railway-variables"
+title = "changing or printing Railway variables"
+family = "pack-railway"
+severity = "high"
+action = "ask"
+why = "Printing variables puts every secret in the agent's context. Setting one redeploys the service."
+safer = "Change variables yourself in the dashboard."
+reversible = "partial"
+[rule.match]
+cmd = ["railway"]
+args_regex = '''^(?:variables?|vars)\b(?:.*--(?:set|kv|json)|\s*$)'''
+[rule.examples]
+match = ["railway variables --set A=b", "railway variables"]
+no_match = ["railway status"]
+
+[[rule]]
+id = "pack-railway-connect"
+title = "opening a shell on a Railway database or service"
+family = "pack-railway"
+severity = "high"
+action = "ask"
+why = "What is typed there is not checked by Kneepad."
+safer = "Use a read-only connection string for the task."
+reversible = "partial"
+[rule.match]
+cmd = ["railway"]
+args_regex = '''^(?:connect|ssh)(?:\s|$)'''
+[rule.examples]
+match = ["railway connect Postgres", "railway ssh"]
+no_match = ["railway logs"]
+
+[[rule]]
+id = "pack-railway-environment"
+title = "linking to or changing a Railway environment"
+family = "pack-railway"
+severity = "medium"
+action = "ask"
+why = "The link decides what every later command acts on."
+safer = "Link it yourself, and give the agent a project token for one environment."
+reversible = "partial"
+[rule.match]
+cmd = ["railway"]
+args_regex = '''^(?:environment|env|link|unlink|volume\s+(?:detach|update))(?:\s|$)'''
+[rule.examples]
+match = ["railway environment production", "railway volume detach"]
+no_match = ["railway list"]

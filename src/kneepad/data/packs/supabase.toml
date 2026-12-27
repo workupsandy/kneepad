@@ -1,0 +1,53 @@
+# Policy pack. Off by default: turn it on with packs = ["supabase"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Supabase"
+about = "Remote migrations, secrets and functions. Resets and deletes are covered without this pack."
+
+[[rule]]
+id = "pack-supabase-push"
+title = "pushing migrations to a linked Supabase project"
+family = "pack-supabase"
+severity = "high"
+action = "ask"
+why = "The linked project is usually the live one, and migrations run at once."
+safer = "Run supabase db push --dry-run, and test on a branch."
+reversible = "partial"
+[rule.match]
+cmd = ["supabase"]
+args_regex = '''(?:db\s+push|migration\s+(?:up|repair|squash)|config\s+push)'''
+[rule.examples]
+match = ["supabase db push", "supabase migration repair 2024 --status reverted"]
+no_match = ["supabase db diff", "supabase migration list"]
+
+[[rule]]
+id = "pack-supabase-secrets"
+title = "reading keys or changing secrets"
+family = "pack-supabase"
+severity = "high"
+action = "ask"
+why = "The service role key skips row level security."
+safer = "Set secrets yourself in the dashboard."
+reversible = "partial"
+[rule.match]
+cmd = ["supabase"]
+args_regex = '''(?:secrets\s+(?:set|unset)|projects\s+api-keys)'''
+[rule.examples]
+match = ["supabase secrets set A=b", "supabase projects api-keys --project-ref x"]
+no_match = ["supabase secrets list"]
+
+[[rule]]
+id = "pack-supabase-functions"
+title = "deploying or removing edge functions"
+family = "pack-supabase"
+severity = "medium"
+action = "ask"
+why = "This changes what live users call."
+safer = "Try it with supabase functions serve first."
+reversible = "partial"
+[rule.match]
+cmd = ["supabase"]
+args_regex = '''functions\s+(?:deploy|delete)'''
+[rule.examples]
+match = ["supabase functions deploy hello"]
+no_match = ["supabase functions serve", "supabase functions list"]

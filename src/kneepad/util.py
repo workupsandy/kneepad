@@ -68,13 +68,48 @@ _REDACTIONS = [
         r"\1\2[REDACTED]",
     ),
     (re.compile(r"(?i)(--(?:password|token|secret|api-key)\s+)(\S+)"), r"\1[REDACTED]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 [REDACTED]"),
+    (re.compile(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"), "[REDACTED-PRIVATE-KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"), "[REDACTED-JWT]"),
+    (re.compile(r"\b(?:sk|rk|pk|whsec)_(?:live_|test_)?[A-Za-z0-9]{16,}\b"), "[REDACTED-STRIPE-KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"), "[REDACTED-GOOGLE-KEY]"),
+    (re.compile(r"\b(?:npm_|hf_|glpat-|dop_v1_|shpat_|pypi-|github_pat_|sbp_|vcp_|SG\.|kpa1\.)[A-Za-z0-9._-]{16,}"), "[REDACTED-TOKEN]"),
+    (re.compile(r"(?i)(\b(?:mysql|mysqldump|mariadb|mysqladmin)\b[^|;&\n]*?\s-p)(?!\s|assword)(\"[^\"]*\"|'[^']*'|\S+)"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\s(?:-u|--user|--proxy-user)[ =]?[\"']?[^\s:\"']+:)([^\s\"']+)"), r"\1[REDACTED]"),
     (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED-AWS-KEY]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "[REDACTED-GITHUB-TOKEN]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED-API-KEY]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED-SLACK-TOKEN]"),
     (re.compile(r"(://[^/\s:@]+:)[^/\s@]+(@)"), r"\1[REDACTED]\2"),
 ]
+
+
+_SECRET_KEY = re.compile(r"(?i)(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credential|authorization|cookie)")
+
+
+def _secret_values() -> list:
+    """Values of secret-named environment variables, longest first, so a command that has one typed out is still redacted."""
+    vals = {v for k, v in os.environ.items() if len(v) >= 8 and _SECRET_KEY.search(k) and not v.startswith(("/", "~")) and not v.isdigit()
+            and v.lower() not in ("disabled", "required", "optional")}
+    return sorted(vals, key=len, reverse=True)
+
+
+def redact_data(obj, depth: int = 0):
+    """A copy of JSON data with the values under secret-looking keys replaced."""
+    if depth > 40:
+        return "[TOO-DEEP]"
+    if isinstance(obj, dict):
+        return {str(k): "[REDACTED]" if _SECRET_KEY.search(str(k)) and isinstance(v, (str, int)) and v else redact_data(v, depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [redact_data(v, depth + 1) for v in obj]
+    return obj
+
+
+def printable(text: str) -> str:
+    """Text for a terminal, with control and direction-changing characters shown as escapes.
+
+    What a person approves must be what they see: an agent's command may hold escape codes that hide or rewrite part of it."""
+    return "".join(ch if ch.isprintable() else f"\\x{ord(ch):02x}" if ord(ch) < 256 else f"\\u{ord(ch):04x}" for ch in text)
 
 
 _REDACT_SLACK = 512  # look this far past the limit so a secret that straddles it is seen whole before the cut
@@ -89,6 +124,9 @@ def redact(text: str, limit: int = 4096) -> str:
     window = text if len(text) <= limit + _REDACT_SLACK else text[: limit + _REDACT_SLACK]
     for pat, repl in _REDACTIONS:
         window = pat.sub(repl, window)
+    for v in _secret_values():
+        if v in window:
+            window = window.replace(v, "[REDACTED-ENV-VALUE]")
     if len(text) <= limit:
         return window
     return window[:limit] + "...[truncated]"

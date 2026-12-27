@@ -52,8 +52,8 @@ class TestSelfRemoval(IsolatedCase):
     def test_rule_counts(self):
         from kneepad.rules import load_default_rules
         rules = load_default_rules()
-        self.assertEqual(len(rules), 253)
-        self.assertEqual(len([r for r in rules if not r.virtual]), 220)
+        self.assertEqual(len(rules), 265)
+        self.assertEqual(len([r for r in rules if not r.virtual]), 224)
 
 
 if __name__ == "__main__":

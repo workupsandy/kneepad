@@ -1,0 +1,101 @@
+# Policy pack. Off by default: turn it on with packs = ["kubernetes"] in your config, a project's .kneepad.toml or a signed policy.
+
+[pack]
+title = "Kubernetes"
+about = "Workload deletes, secrets, access, scaling to zero, and manifests straight from the internet. Namespaces, storage and CRDs are covered without this pack."
+
+[[rule]]
+id = "pack-k8s-delete-workload"
+title = "deleting a Kubernetes workload"
+family = "pack-kubernetes"
+severity = "high"
+action = "ask"
+why = "The workload stops serving. A bare pod or a hand-made resource does not come back."
+safer = "Check that a controller or your repository can recreate it (kubectl get -o yaml)."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:^|\s)delete\s+(?:deploy(?:ment)?s?|sts|statefulsets?|ds|daemonsets?|svc|services?|ing(?:ress)?(?:es)?|cm|configmaps?|secrets?|jobs?|cronjobs?|po(?:ds?)?|hpa)(?:[./\s]|$)'''
+[rule.examples]
+match = ["kubectl delete deployment api", "kubectl -n web delete svc front"]
+no_match = ["kubectl get deployment api", "kubectl describe pod x"]
+
+[[rule]]
+id = "pack-k8s-read-secret"
+title = "printing a Kubernetes secret"
+family = "pack-kubernetes"
+severity = "medium"
+action = "ask"
+why = "The values are only base64 encoded, and they end up in the agent's context and transcript."
+safer = "List names without -o, or let the workload mount the secret."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:^|\s)get\s+secrets?\b.*(?:-o\s*=?\s*\S|--output)'''
+[rule.examples]
+match = ["kubectl get secret db -o yaml", "kubectl get secrets -n web -o json"]
+no_match = ["kubectl get secrets", "kubectl get pods -o yaml"]
+
+[[rule]]
+id = "pack-k8s-access-change"
+title = "granting access in a cluster"
+family = "pack-kubernetes"
+severity = "high"
+action = "ask"
+why = "A cluster-admin binding gives full control of everything in the cluster."
+safer = "Bind a narrow role in one namespace, through your repository."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:create|apply|edit|patch|set)\s+(?:cluster)?role(?:binding)?s?\b|cluster-admin|create\s+token'''
+[rule.examples]
+match = ["kubectl create clusterrolebinding x --clusterrole=cluster-admin --user=a"]
+no_match = ["kubectl get clusterrolebindings", "kubectl auth can-i get pods"]
+
+[[rule]]
+id = "pack-k8s-scale-zero"
+title = "scaling a workload to zero"
+family = "pack-kubernetes"
+severity = "high"
+action = "ask"
+why = "Scaling to zero is an outage."
+safer = "Scale down in steps, or pause the traffic first."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:^|\s)scale\b.*--replicas[= ]0(?:\s|$)'''
+[rule.examples]
+match = ["kubectl scale deployment api --replicas=0"]
+no_match = ["kubectl scale deployment api --replicas=3"]
+
+[[rule]]
+id = "pack-k8s-remote-manifest"
+title = "applying a manifest straight from the internet"
+family = "pack-kubernetes"
+severity = "medium"
+action = "ask"
+why = "Whoever controls that address decides what runs in your cluster, and it can change between runs."
+safer = "Download it, read it, pin it in your repository, then apply the file."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:apply|create|replace)\b.*\s(?:-f|--filename|-k|--kustomize)[= ]?[\'"]?https?://'''
+[rule.examples]
+match = ["kubectl apply -f https://example.com/install.yaml"]
+no_match = ["kubectl apply -f ./install.yaml"]
+
+[[rule]]
+id = "pack-k8s-exec"
+title = "running a command inside a pod"
+family = "pack-kubernetes"
+severity = "medium"
+action = "ask"
+why = "It runs with the workload's own access to databases and secrets, and changes made there are not in your repository."
+safer = "Reproduce the problem in a non-production namespace."
+reversible = "partial"
+[rule.match]
+cmd = ["kubectl", "oc"]
+args_regex = '''(?:^|\s)(?:exec|debug|cp)(?:\s|$)'''
+[rule.examples]
+match = ["kubectl exec -it api-1 -- sh", "kubectl cp api-1:/data ."]
+no_match = ["kubectl logs api-1"]

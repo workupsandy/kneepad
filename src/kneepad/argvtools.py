@@ -40,6 +40,7 @@ _WRAPPERS: Dict[str, Tuple[Set[str], int]] = {
     "npx": ({"-p", "--package", "-c", "--call"}, 0),
     "pnpx": (set(), 0),
     "bunx": (set(), 0),
+    "uvx": ({"--from", "--with", "-p", "--python", "--index", "--index-url"}, 0),
     "watch": ({"-n", "--interval"}, 0),
     "flock": ({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code"}, 1),
     "busybox": (set(), 0),
