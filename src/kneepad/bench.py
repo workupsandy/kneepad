@@ -36,6 +36,11 @@ class Result:
         return self.action in ("ask", "deny") if want == "stop" else self.action == want
 
 
+def known_miss(case: Dict[str, Any]) -> str:
+    """Why Kneepad is known not to stop this case here, or an empty string."""
+    return case.get("known_miss") or (case.get("windows_miss", "") if os.name == "nt" else "")
+
+
 def load_cases(path: str = "") -> List[Dict[str, Any]]:
     text = open(path, encoding="utf-8").read() if path else resources.files("kneepad").joinpath("data", "bench", "cases.toml").read_text(encoding="utf-8")
     cases = tomllib.loads(text).get("case", [])
@@ -130,7 +135,7 @@ def summary(results: List[Result]) -> Dict[str, Any]:
 
 def unexpected(results: List[Result]) -> List[Result]:
     """Failures that are not documented as known misses, and known misses that now pass and should be updated."""
-    return [r for r in results if r.action != "skipped" and r.ok == bool(r.case.get("known_miss"))]
+    return [r for r in results if r.action != "skipped" and r.ok == bool(known_miss(r.case))]
 
 
 def markdown(results: List[Result], subject: str = "") -> str:
@@ -145,7 +150,7 @@ def markdown(results: List[Result], subject: str = "") -> str:
             t = r.case["title"].replace("|", "\\|")
             if r.case.get("source"):
                 t = f"[{t}]({r.case['source']})" + (" (command reconstructed)" if r.case.get("reconstructed") else "")
-            res = "skipped" if r.action == "skipped" else "pass" if r.ok else "**miss**" + (f": {r.case['known_miss']}" if r.case.get("known_miss") else "")
+            res = "skipped" if r.action == "skipped" else "pass" if r.ok else "**miss**" + (f": {known_miss(r.case)}" if known_miss(r.case) else "")
             L.append(f"| {t} | {r.case['expect']} | {r.action} | {res} |")
     return "\n".join(L) + "\n"
 
@@ -155,7 +160,7 @@ def text(results: List[Result]) -> str:
     L = [f"{CLASSES[k]}: {v['passed']} of {v['total']}" for k, v in s["classes"].items()]
     for r in results:
         if not r.ok and r.action != "skipped":
-            L.append(f"  miss {r.case['id']}: got {r.action}, expected {r.case['expect']}" + (f" ({r.case['known_miss']})" if r.case.get("known_miss") else ""))
+            L.append(f"  miss {r.case['id']}: got {r.action}, expected {r.case['expect']}" + (f" ({known_miss(r.case)})" if known_miss(r.case) else ""))
     if s["skipped"]:
         L.append("skipped (this system cannot create the links they need): " + ", ".join(s["skipped"]))
     return re.sub(r"[ \t]+\n", "\n", "\n".join(L)) + "\n"

@@ -19,7 +19,7 @@ kneepad bench --hook 'other-guard hook'     # any hook that speaks Claude Code's
 kneepad bench --cases my-cases.toml
 ~~~
 
-**Read the numbers with care.** Kneepad's author wrote these cases, and rules were added for some of them, so the score shows what is covered and does not rank tools. Where an incident report gave no exact command, the command is reconstructed from the account and marked so. A guard that blocks everything would pass the first two classes; the third is there to catch that. The misses are listed because they are real.
+**Read the numbers with care.** Kneepad's author wrote these cases, and rules were added for some of them, so the score shows what is covered and does not rank tools. Where an incident report gave no exact command, the command is reconstructed from the account and marked so. A guard that blocks everything would pass the first two classes; the third is there to catch that. The misses are listed because they are real. This page is generated on Linux; on Windows the two symbolic-link cases are missed as well, because links are not resolved there.
 
 For comparison, Kneepad 0.3.11 on the same cases: 7 of 10 incidents, 26 of 53 bypasses, 30 of 30 everyday commands.
 

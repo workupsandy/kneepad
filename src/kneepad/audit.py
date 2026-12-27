@@ -407,7 +407,8 @@ class AuditLog:
             try:
                 if not self._is_live(fd):
                     raise OSError("the log was replaced while waiting for it; try again")
-                with open(self.path, "rb") as fh:
+                os.lseek(fd, 0, os.SEEK_SET)  # through the locked descriptor: on Windows nobody else may read the locked bytes, not even this process
+                with os.fdopen(os.dup(fd), "rb") as fh:
                     lines = fh.readlines()
                 cut = 0
                 while cut < len(lines) - 1 and json.loads(lines[cut])["ts"] < keep_from_ts:

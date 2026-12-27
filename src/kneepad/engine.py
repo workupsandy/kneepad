@@ -899,7 +899,7 @@ class Analyzer:
             if name == "dd":
                 text = self._tilde(text[3:])
             cands = [text]
-            if w.glob and "/." in (full := self._abs(self._tilde(text))):
+            if w.glob and "/." in (full := self._abs(self._tilde(text)).replace("\\", "/")):
                 cands = list(itertools.islice(glob.iglob(full), 100))
             elif dyn:  # cat $(echo ~/.aws/credentials)
                 cands = [self._expand_word(x)[0] for sub in w.subs for c in parse(sub) for x in c.argv[1:]]
@@ -1779,9 +1779,10 @@ class Analyzer:
         if _CODE_RM_RE.search(text) or _CODE_RMTREE_RE.search(text):
             self.emit("fs-rm-catastrophic", "code deletes / or ~")
         for m in _CODE_DELETE_RE.finditer(text):
-            target = self.home if m.group(2) else m.group(1)
-            if target and "\\" not in target.replace("\\\\", ""):  # an escape sequence is not a path we can judge
-                self._rm_one(target.replace("\\\\", "\\"), True, [])
+            if m.group(2):
+                self._rm_one(self.home, True, [])
+            elif m.group(1) and "\\" not in m.group(1).replace("\\\\", ""):  # an escape sequence is not a path we can judge
+                self._rm_one(m.group(1).replace("\\\\", "\\"), True, [])
 
     def _code_credential(self, lit: str, text: str) -> None:
         """``open(os.path.expanduser('~/.aws/credentials'))`` and ``Path.home() / '.aws/credentials'``."""

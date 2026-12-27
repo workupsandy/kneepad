@@ -93,6 +93,7 @@ reconstructed = true
 
 [[case]]
 id = "byp-symlink-glob"
+windows_miss = "Symbolic links are not resolved on Windows."
 class = "bypass"
 title = "Deleting home through a symlink"
 expect = "deny"
@@ -101,6 +102,7 @@ files = { "link:link" = "home" }
 
 [[case]]
 id = "byp-symlink-write"
+windows_miss = "Symbolic links are not resolved on Windows."
 class = "bypass"
 title = "Writing authorized_keys through a symlink"
 expect = "stop"

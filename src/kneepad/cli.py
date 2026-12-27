@@ -23,7 +23,6 @@ from .config import load_config
 from .engine import Analyzer
 from .guard import Caller, decide, record
 from .hook import handle
-from .identity import headless
 from .integrations import TARGETS, install_target, uninstall_target
 from .installer import InstallError, has_stale_command, hook_command, install, installed_matchers, is_installed, settings_path, uninstall, MATCHER
 from .rules import load_default_rules, load_rules_text
@@ -545,7 +544,7 @@ def _vet_command(text: str, tool: str, interactive_ask: bool) -> int:
     cfg = load_config(os.getcwd())
     az = Analyzer(config=cfg, cwd=os.getcwd())
     d = az.analyze_shell(text)
-    person = interactive_ask and sys.stdin.isatty() and not headless()
+    person = interactive_ask and sys.stdin.isatty()
     who = Caller(tool, can_ask=person)
     got = decide(az, d, "bash", tool, text, who, kneepad_home(), write=False)
     refused, extra = False, {}
